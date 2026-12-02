@@ -38,11 +38,14 @@ export interface FormalisedClaimResponse {
   predicate: string;
   kind: Claim["kind"];
   claimType: Claim["claimType"];
-  claimedLevel: EvidenceLevel;
+  /** Optional: the formaliser schema deliberately has no numeric fields. */
+  claimedLevel?: EvidenceLevel;
+  rationale?: string;
   ambiguityFlags: string[];
   flags?: string[];
   injection?: boolean;
   providerId?: string;
+  promptVersion?: string;
 }
 
 export interface AuditFindingDetailed extends Finding {
@@ -57,19 +60,32 @@ export interface WorkerAuditResponse {
   findings: AuditFindingDetailed[];
 }
 
-export async function parseEvidenceViaWorker(
-  csv: string,
-): Promise<ParsedWorkerEvidenceResponse> {
-  const res = await fetch(`${WORKER_API_BASE}/api/evidence/parse`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ csv }),
-  });
-  const data = (await res.json()) as ParsedWorkerEvidenceResponse & { error?: string };
-  if (!res.ok) {
-    throw new Error(data.error ?? "Failed to parse interview CSV.");
+/**
+ * Prefer the real provider route (server build / local dev), and fall back to
+ * the deterministic Worker template when the app is served as a static export.
+ * The caller cannot choose a provider id, so no key can be injected.
+ */
+export async function formaliseClaim(
+  rawText: string,
+  slug = "local",
+): Promise<FormalisedClaimResponse> {
+  try {
+    const res = await fetch(
+      `/api/workspaces/${encodeURIComponent(slug)}/claims/formalise`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rawText }),
+      },
+    );
+    if (res.ok) {
+      return (await res.json()) as FormalisedClaimResponse;
+    }
+    // 404/405 means the static export has no API routes: use the Worker.
+  } catch {
+    // Network failure or static host: use the Worker.
   }
-  return data;
+  return formaliseClaimViaWorker(rawText);
 }
 
 export async function formaliseClaimViaWorker(

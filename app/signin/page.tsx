@@ -3,8 +3,8 @@
 import {
   createUserWithEmailAndPassword,
   deleteUser,
-  fetchSignInMethodsForEmail,
   getAdditionalUserInfo,
+  reload,
   sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -42,11 +42,15 @@ export default function SignInPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [awaitingVerification, setAwaitingVerification] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const checkingGoogleRef = useRef(false);
 
+  // C18: the identity requirement is enforced in firestore.rules, so the
+  // navigation has to wait for it too. An unverified account that lands on
+  // /audit can read but never write: the workspace rules refuse its writes.
   useEffect(() => {
-    if (!loading && user && !checkingGoogleRef.current) {
+    if (!loading && user?.emailVerified && !checkingGoogleRef.current) {
       router.replace("/audit");
     }
   }, [loading, user, router]);
@@ -78,7 +82,13 @@ export default function SignInPage() {
         return;
       }
       checkingGoogleRef.current = false;
-      router.push("/audit");
+      if (cred.user.emailVerified) {
+        router.push("/audit");
+      } else {
+        setAwaitingVerification(cred.user.email ?? email.trim());
+        setNotice("Verify your email address before you continue.");
+        setBusy(false);
+      }
     } catch (err) {
       checkingGoogleRef.current = false;
       const msg = err instanceof Error ? err.message : "Google sign-in failed.";
@@ -150,7 +160,9 @@ export default function SignInPage() {
               doc(db, "users", cred.user.uid),
               {
                 uid: cred.user.uid,
-                email: email.trim(),
+                // Use Firebase's normalised address so it matches the token
+                // email that firestore.rules checks against.
+                email: cred.user.email ?? email.trim(),
                 displayName: fullName,
                 firstName: cleanFirst,
                 lastName: cleanLast,
@@ -166,43 +178,86 @@ export default function SignInPage() {
         }
         try {
           await sendEmailVerification(cred.user);
+          setNotice("Verification email sent. Open it to activate your account.");
         } catch {
-          // Non-blocking verification email
+          // The send failed, so the account cannot be verified yet. Say so
+          // rather than pretending the identity requirement was met.
+          setNotice("We could not send the verification email. Try again in a moment.");
         }
-        router.push("/audit");
+        // C18: navigation waits for the verification. The rules refuse the
+        // writes of an unverified account, so entering the studio first would
+        // only produce a silent permission error.
+        if (cred.user.emailVerified) {
+          router.push("/audit");
+        } else {
+          setAwaitingVerification(cred.user.email ?? email.trim());
+        }
       } else {
-        await signInWithEmailAndPassword(auth, email.trim(), password);
-        router.push("/audit");
+        const signedIn = await signInWithEmailAndPassword(auth, email.trim(), password);
+        if (signedIn.user.emailVerified) {
+          router.push("/audit");
+        } else {
+          setAwaitingVerification(signedIn.user.email ?? email.trim());
+          setNotice("Verify your email address before you continue.");
+        }
       }
     } catch (err) {
       const code = (err as { code?: string })?.code ?? "";
-      if (code === "auth/email-already-in-use") {
-        setError("An account with this email already exists. Switch to Sign In and enter your password.");
-      } else if (code === "auth/user-not-found") {
-        setError("No account found for this email. Please create an account first before signing in.");
-      } else if (code === "auth/wrong-password") {
-        setError("Incorrect password for this email account. Please check your password and try again.");
-      } else if (code === "auth/invalid-credential") {
-        try {
-          const methods = await fetchSignInMethodsForEmail(auth, email.trim());
-          if (methods.length === 0) {
-            setError("No account found for this email. Please create an account first before signing in.");
-          } else if (!methods.includes("password") && methods.includes("google.com")) {
-            setError("This email is registered with Google Sign-In. Please continue with Google.");
-          } else {
-            setError("Incorrect password for this email account. Please check your password and try again.");
-          }
-        } catch {
-          setError("Incorrect email or password. If you have not registered yet, please create an account first.");
-        }
+      if (code === "auth/too-many-requests") {
+        setError("Too many attempts. Please wait a moment and try again.");
       } else if (code === "auth/weak-password") {
-        setError("Password must be at least 6 characters.");
-      } else if (code === "auth/too-many-requests") {
-        setError("Too many failed attempts. Please wait a moment and try again.");
+        setError("Password must be at least 12 characters.");
       } else {
-        const msg = err instanceof Error ? err.message : "Authentication failed.";
-        setError(msg.replace(/^Firebase:\s*/i, ""));
+        // Deliberately generic: never reveal whether an address is registered.
+        setError(
+          mode === "signup"
+            ? "Could not create the account. If you already have one, sign in instead."
+            : "Incorrect email or password.",
+        );
       }
+      setBusy(false);
+    }
+  }
+
+  async function resendVerification() {
+    const auth = getFirebaseAuth();
+    const current = auth?.currentUser;
+    if (!auth || !current) {
+      setError("Firebase authentication is not configured.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await sendEmailVerification(current);
+      setNotice("Verification email sent. Open it to activate your account.");
+    } catch {
+      setError("We could not send the verification email. Try again in a moment.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function refreshVerification() {
+    const auth = getFirebaseAuth();
+    const current = auth?.currentUser;
+    if (!auth || !current) {
+      setError("Firebase authentication is not configured.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await reload(current);
+      if (current.emailVerified) {
+        setAwaitingVerification(null);
+        router.push("/audit");
+      } else {
+        setNotice("Still unverified. Open the link in the verification email first.");
+      }
+    } catch {
+      setError("Could not refresh the session. Try again.");
+    } finally {
       setBusy(false);
     }
   }
@@ -229,10 +284,10 @@ export default function SignInPage() {
 
       <main className="flex-1 flex items-center justify-center px-6 py-12">
         <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
+          initial={{ y: 8 }}
+          animate={{ y: 0 }}
           transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-          className="w-full max-w-[440px] bg-[var(--bg-surface)] border border-[var(--border-hair)] rounded-none"
+          className="w-full max-w-[440px] bg-[var(--bg-surface)] border border(--var(--border-hair)] rounded-none"
         >
           <div className="px-8 pt-8 pb-6 border-b border-[var(--border-hair)]">
             <p className="font-mono-tabular text-[11px] uppercase tracking-[0.12em] text-[var(--ink-muted)] mb-2">
@@ -416,10 +471,10 @@ export default function SignInPage() {
                   id="signin-password"
                   type="password"
                   required
-                  minLength={6}
+                  minLength={mode === "signup" ? 12 : undefined}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Minimum 6 characters"
+                  placeholder={mode === "signup" ? "Minimum 12 characters" : "Your password"}
                   className="w-full px-3.5 py-2 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent-graphic)] focus:outline-none"
                 />
               </div>
@@ -436,7 +491,7 @@ export default function SignInPage() {
                     id="signup-confirm-password"
                     type="password"
                     required
-                    minLength={6}
+                    minLength={12}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter your password"
@@ -460,6 +515,41 @@ export default function SignInPage() {
                   className="px-3.5 py-2.5 bg-[var(--status-emerald-bg)] border border-[var(--status-emerald)] text-[var(--status-emerald)] font-mono-tabular text-[11px]"
                 >
                   {notice}
+                </div>
+              )}
+
+              {/* C18: the account exists but its address is not proven yet.
+                  The Firestore rules refuse its writes, so the product waits
+                  here rather than opening a studio that cannot save. */}
+              {awaitingVerification && (
+                <div
+                  data-testid="awaiting-verification"
+                  className="px-3.5 py-3 bg-[var(--bg-elevated)] border border-[var(--border-elevated)] space-y-2"
+                >
+                  <p className="text-[12px] text-[var(--ink-secondary)]">
+                    A verification link was sent to{" "}
+                    <span className="text-[var(--ink-primary)]">{awaitingVerification}</span>.
+                    Your account can read, but it cannot write workspace data until
+                    the address is verified.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void refreshVerification()}
+                      className="px-3 py-1.5 bg-[var(--cta-bg)] text-[var(--cta-text)] text-[12px] font-medium rounded-[2px] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                    >
+                      I have verified — continue
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void resendVerification()}
+                      className="px-3 py-1.5 border border-[var(--border-elevated)] text-[12px] text-[var(--ink-secondary)] rounded-[2px] hover:bg-[var(--bg-canvas)] cursor-pointer disabled:opacity-50"
+                    >
+                      Resend the email
+                    </button>
+                  </div>
                 </div>
               )}
 

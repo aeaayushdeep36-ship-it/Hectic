@@ -6,7 +6,9 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { LEVEL_LABELS } from "@/lib/levels";
 import { DEFAULT_ANALYSIS_PROVIDER, MODEL_BY_PROVIDER } from "@/lib/provider-options";
-import { parseRosterUpload, type RosterUploadPreview } from "@/lib/roster-upload";
+import { parseRosterUpload, redactRosterCsv, type RosterUploadPreview } from "@/lib/roster-upload";
+import type { EvidencePolarity } from "@/lib/types";
+import { ROLES } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
 
 interface Proposal {
@@ -17,6 +19,38 @@ interface Proposal {
   claimType: "theme" | "prevalence";
   rationale: string;
   ambiguityFlags: string[];
+}
+
+/**
+ * C26: the founder's judgement about one interview and the claim being
+ * formalised. `bearsOn` is the relevance dimension; `polarity` says which way
+ * the interview cuts. Both are stored with the claim and both are read by
+ * the engine.
+ */
+interface Judgement {
+  readonly bearsOn: boolean;
+  readonly polarity: EvidencePolarity;
+}
+
+const JUDGEMENT_OPTIONS: readonly {
+  readonly value: string;
+  readonly label: string;
+  readonly judgement: Judgement;
+}[] = [
+  { value: "supports", label: "Supports", judgement: { bearsOn: true, polarity: "supports" } },
+  { value: "contradicts", label: "Contradicts", judgement: { bearsOn: true, polarity: "contradicts" } },
+  { value: "ambiguous", label: "Ambiguous", judgement: { bearsOn: true, polarity: "ambiguous" } },
+  { value: "irrelevant", label: "Not about this claim", judgement: { bearsOn: false, polarity: "ambiguous" } },
+];
+
+const DEFAULT_JUDGEMENT: Judgement = { bearsOn: true, polarity: "supports" };
+
+/** C13: a comma-separated list of segments becomes the claim's scope. */
+function splitList(value: string): string[] {
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 }
 
 export function WorkspaceDrawer({
@@ -43,6 +77,12 @@ export function WorkspaceDrawer({
   const [claimError, setClaimError] = useState<string | null>(null);
   const [claimSaved, setClaimSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  // C13: the declared scope of the claim, as segments and roles.
+  const [populationSegments, setPopulationSegments] = useState("");
+  const [populationRoles, setPopulationRoles] = useState<string[]>([]);
+  // C26: the founder's judgement per roster row, keyed by the roster's own
+  // row id. The server maps those to the stored evidence ids.
+  const [judgements, setJudgements] = useState<Record<string, Judgement>>({});
 
   useEffect(() => {
     if (!open) return;
@@ -122,6 +162,16 @@ export function WorkspaceDrawer({
         observed: null,
         precisionTolerance: null,
         ambiguityFlags: proposal.ambiguityFlags,
+        // C13: the declared scope. Without it the engine cannot tell which
+        // rows are in population and every row counts.
+        populationSegments: splitList(populationSegments),
+        populationRoles,
+        // C26: the founder's judgement about each interview.
+        evidenceTags: Object.entries(judgements).map(([evidenceId, judgement]) => ({
+          evidenceId,
+          bearsOn: judgement.bearsOn,
+          polarity: judgement.polarity,
+        })),
       }),
     });
     const body = (await res.json()) as { error?: string };
@@ -143,10 +193,20 @@ export function WorkspaceDrawer({
     setClaimError(null);
     try {
       if (preview) {
+        // Redact on the device, exactly as the audit page does: the raw file
+        // (third-party PII) must never cross a socket.
+        const redacted = redactRosterCsv(preview.csv);
+        if (redacted.rows.length === 0) {
+          setImportError(
+            redacted.errors[0]?.reason ?? "No valid rows could be parsed from this CSV.",
+          );
+          setBusy(false);
+          return;
+        }
         const impRes = await fetch(`/api/workspaces/${slug}/evidence/import`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ csv: preview.csv }),
+          body: JSON.stringify({ csv: redacted.csv }),
         });
         const impBody = (await impRes.json()) as { imported?: number; error?: string };
         if (!impRes.ok) {
@@ -192,6 +252,21 @@ export function WorkspaceDrawer({
   }
 
   const headerIdx = (name: string) => preview?.headers.indexOf(name) ?? -1;
+
+  const rosterId = (row: readonly string[], index: number): string =>
+    row[headerIdx("id")] ?? row[0] ?? `row-${index}`;
+
+  const judgementValue = (judgement: Judgement): string => {
+    if (!judgement.bearsOn) return "irrelevant";
+    return JUDGEMENT_OPTIONS.find((option) => option.judgement.polarity === judgement.polarity)
+      ?.value ?? "supports";
+  };
+
+  const setJudgement = (id: string, value: string) => {
+    const option = JUDGEMENT_OPTIONS.find((entry) => entry.value === value);
+    if (!option) return;
+    setJudgements((current) => ({ ...current, [id]: option.judgement }));
+  };
 
   return (
     <AnimatePresence>
@@ -299,17 +374,39 @@ export function WorkspaceDrawer({
                 </p>
                 <div className="border-t border-[var(--border-hair)] divide-y divide-[var(--border-hair)]">
                   {preview ? (
-                    preview.rows.slice(0, 4).map((row, idx) => {
+                    preview.rows.slice(0, 8).map((row, idx) => {
                       const org = row[headerIdx("orgId")] ?? row[1] ?? "org";
                       const seg = row[headerIdx("segment")] ?? row[3] ?? "Segment";
                       const role = row[headerIdx("role")] ?? row[4] ?? "role";
                       const lvl = row[headerIdx("evidenceType")] ?? row[7] ?? "2";
+                      const id = rosterId(row, idx);
+                      const judgement = judgements[id] ?? DEFAULT_JUDGEMENT;
                       return (
                         <div
-                          key={idx}
-                          className="py-2.5 font-mono-tabular text-[12px] text-[var(--ink-secondary)] truncate"
+                          key={id}
+                          className="py-2.5 font-mono-tabular text-[12px] text-[var(--ink-secondary)]"
                         >
-                          <span className="text-[var(--ink-primary)]">{org}</span> · {seg} · {role} · L{lvl}
+                          <div className="flex items-baseline justify-between gap-3 truncate">
+                            <span className="truncate">
+                              <span className="text-[var(--ink-primary)]">{org}</span> · {seg} · {role} · L{lvl}
+                            </span>
+                          </div>
+                          <label className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                            <span className="sr-only">Relevance of {org} for this claim</span>
+                            <select
+                              value={judgementValue(judgement)}
+                              onChange={(e) => setJudgement(id, e.target.value)}
+                              aria-label={`Relevance of ${org} for this claim`}
+                              className="px-2 py-1 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] font-mono-tabular text-[11px] text-[var(--ink-primary)]"
+                            >
+                              {JUDGEMENT_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>
+                                  {option.label}
+                                </option>
+                              ))}
+                            </select>
+                            <span>for this claim</span>
+                          </label>
                         </div>
                       );
                     })
@@ -319,6 +416,11 @@ export function WorkspaceDrawer({
                     </p>
                   )}
                 </div>
+                {preview && preview.rows.length > 8 && (
+                  <p className="mt-2 font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                    Showing the first 8 of {preview.rows.length} rows.
+                  </p>
+                )}
               </div>
 
               <div className="h-[1px] bg-[#1E222A]" />
@@ -387,6 +489,56 @@ export function WorkspaceDrawer({
                       >
                         {claimSaved ? "Saved ✓" : "Save Claim"}
                       </button>
+                    </div>
+
+                    {/* C13: the declared scope. Without it the engine cannot
+                        tell which rows are in population, so every row counts
+                        and the claim reads as broader than it is. */}
+                    <div className="pt-1">
+                      <label
+                        htmlFor="drawer-segments"
+                        className="font-mono-tabular text-[11px] text-[var(--ink-muted)]"
+                      >
+                        Population scope — segments
+                      </label>
+                      <input
+                        id="drawer-segments"
+                        type="text"
+                        value={populationSegments}
+                        onChange={(e) => setPopulationSegments(e.target.value)}
+                        placeholder="e.g., SMB retail, clinics"
+                        aria-describedby="drawer-segments-hint"
+                        className="mt-1 w-full px-2.5 py-1.5 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] text-[12px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent-graphic)] focus:outline-none"
+                      />
+                      <p id="drawer-segments-hint" className="mt-1 text-[11px] text-[var(--ink-muted)]">
+                        Comma-separated. Leave empty to count every segment.
+                      </p>
+                      <fieldset className="mt-2">
+                        <legend className="font-mono-tabular text-[11px] text-[var(--ink-muted)]">
+                          Population scope — roles
+                        </legend>
+                        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                          {ROLES.map((role) => (
+                            <label
+                              key={role}
+                              className="flex items-center gap-1.5 text-[12px] text-[var(--ink-secondary)]"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={populationRoles.includes(role)}
+                                onChange={(e) =>
+                                  setPopulationRoles((current) =>
+                                    e.target.checked
+                                      ? [...current, role]
+                                      : current.filter((entry) => entry !== role),
+                                  )
+                                }
+                              />
+                              {role}
+                            </label>
+                          ))}
+                        </div>
+                      </fieldset>
                     </div>
                   </div>
                 )}

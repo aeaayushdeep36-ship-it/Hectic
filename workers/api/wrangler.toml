@@ -5,3 +5,18 @@ compatibility_flags = ["nodejs_compat"]
 
 [vars]
 FIREBASE_PROJECT_ID = "hectic-auditor-2026"
+
+# The repository declares its own compute budget instead of relying on the
+# platform default: a request that would exceed it is refused with a distinct
+# status by the Worker, not killed by the platform.
+[limits]
+cpu_ms = 30000
+
+# A public, unauthenticated compute endpoint needs a rate limit of its own.
+# The binding is optional in local development; when it is missing the Worker
+# still refuses oversized requests and oversized responses.
+[[unsafe.bindings]]
+name = "AUDIT_RATE_LIMITER"
+type = "ratelimit"
+namespace_id = "1001"
+simple = { limit = 10, period = 60 }

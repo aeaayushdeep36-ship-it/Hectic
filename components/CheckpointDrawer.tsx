@@ -182,7 +182,9 @@ export function CheckpointDrawer({
                       </span>
                     </div>
                     <p className="mt-0.5 text-sm text-[var(--ink-muted)]">
-                      {option.consequence}
+                      {option.value === "downgrade"
+                        ? `Restate the claim at L${finding.level} — the level the evidence supports.`
+                        : option.consequence}
                     </p>
                   </div>
                 </label>

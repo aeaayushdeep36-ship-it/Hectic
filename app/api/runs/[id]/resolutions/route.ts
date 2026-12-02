@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { checkRequest, payloadTooLarge, publicError, readJsonObject } from "../../../../../lib/http";
 import { checkFalsifier } from "../../../../../lib/falsifier";
 import { guard } from "../../../../../lib/guard";
-import { addResolution } from "../../../../../server/store";
+import { addResolution, getRun } from "../../../../../server/store";
 
 export const dynamic = "force-dynamic";
 
@@ -67,17 +67,42 @@ export async function POST(
     );
   }
 
+  // The ceiling for a resolution is the finding's own grade, read from the
+  // run — never a level the caller supplies. A downgrade must name a target
+  // level, and that level may not exceed the grade the engine gave the claim.
+  const run = await getRun(id);
+  if (!run) {
+    return NextResponse.json({ error: "UNKNOWN_RUN" }, { status: 404 });
+  }
+  const finding = run.findings.find((item) => item.claimId === claimId);
+  if (!finding) {
+    return NextResponse.json({ error: "UNKNOWN_FINDING" }, { status: 400 });
+  }
+  const ceiling = finding.level;
+  if (action === "downgrade" && (targetLevel === undefined || targetLevel === null)) {
+    return NextResponse.json(
+      { error: "TARGET_LEVEL_REQUIRED", field: "targetLevel" },
+      { status: 400 },
+    );
+  }
+  const requestedLevel = (targetLevel as number | null | undefined) ?? null;
+  // A target level above the finding's grade would record a downgrade to a
+  // strength the evidence does not support. It is clamped to the grade, and
+  // the clamped value is what the resolution stores.
+  const targetLevelForStore =
+    requestedLevel === null ? null : Math.min(requestedLevel, ceiling);
+
   try {
-    const run = addResolution(
+    const updated = await addResolution(
       id,
       claimId,
       action as "downgrade" | "fund_gap" | "accept_limitation",
-      (targetLevel as number | null | undefined) ?? null,
+      targetLevelForStore,
       falsifierText,
       // Free-text notes can contain interviewee details: redact before storage.
       typeof note === "string" ? guard(note).redacted : null,
     );
-    return NextResponse.json({ run });
+    return NextResponse.json({ run: updated });
   } catch (error) {
     return NextResponse.json(
       { error: publicError(error, "RESOLUTION_REJECTED") },

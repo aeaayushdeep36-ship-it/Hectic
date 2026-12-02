@@ -76,6 +76,8 @@ export interface RunView {
   readonly finishedAt: number | null;
   readonly costEur: number;
   readonly callCount: number;
+  /** C17: the run this one supersedes, when it was produced by a recompute. */
+  readonly supersedesRunId: string | null;
   readonly findings: readonly FindingView[];
 }
 

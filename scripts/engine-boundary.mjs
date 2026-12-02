@@ -6,8 +6,6 @@ import { join } from "node:path";
 const BANNED = [
   "react",
   "next/",
-  "drizzle-orm",
-  "better-sqlite3",
   "node:fs",
   "from \"fs\"",
   "node:http",

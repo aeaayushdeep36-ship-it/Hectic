@@ -219,7 +219,7 @@ export function WorkspaceDashboardClient({
       </aside>
 
       {/* ── Main Content Area ────────────────────────────────────────── */}
-      <div className="flex-1 min-w-0 flex flex-col bg-[var(--bg-canvas)]">
+      <main className="flex-1 min-w-0 flex flex-col bg-[var(--bg-canvas)]">
         {/* Top Command Header */}
         <header
           id="overview"
@@ -316,7 +316,12 @@ export function WorkspaceDashboardClient({
                 <table className="w-full border-collapse text-left" aria-label="Coverage matrix">
                   <thead>
                     <tr>
-                      <th className="py-2.5 pr-4 text-[12px] font-normal text-[var(--ink-secondary)]" />
+                      <th
+                        scope="col"
+                        className="py-2.5 pr-4 text-[12px] font-normal text-[var(--ink-secondary)]"
+                      >
+                        <span className="sr-only">Segment</span>
+                      </th>
                       {ROLE_COLUMNS.map((col) => (
                         <th
                           key={col.key}
@@ -598,7 +603,7 @@ export function WorkspaceDashboardClient({
             </span>
           )}
         </footer>
-      </div>
+      </main>
 
       {/* Slide-Over Drawer (Image 3) */}
       <WorkspaceDrawer

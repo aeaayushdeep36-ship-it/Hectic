@@ -22,7 +22,7 @@ export async function POST(
     return NextResponse.json({ error: "CSV_REQUIRED" }, { status: 400 });
   }
   try {
-    const result = importEvidence(slug, body.csv);
+    const result = await importEvidence(slug, body.csv);
     return NextResponse.json(result, { status: 201 });
   } catch (error) {
     const message = error instanceof Error ? error.message : "IMPORT_FAILED";

@@ -4,12 +4,13 @@
  * deeper module.
  */
 
-import type { Claim, EvidenceRow } from "../lib/types";
-import { buildCoverage } from "./coverage";
+import type { Claim, ClaimTag, Coverage, EvidenceRow } from "../lib/types";
+import { buildCoverage, type CoverageOptions } from "./coverage";
 import { buildFinding } from "./verdict";
 import type { Finding } from "../lib/types";
 
 export { buildCoverage, isInPopulation, recommendNextCells } from "./coverage";
+export type { CoverageOptions } from "./coverage";
 export {
   applyFix,
   buildFinding,
@@ -36,16 +37,43 @@ export {
   threshold,
 } from "./thresholds";
 
+/** The founder's judgements about the rows, per claim. */
+export type ClaimTagIndex = ReadonlyMap<string, ReadonlyMap<string, ClaimTag>>;
+
 /** The only composition the CLI and the API need. */
 export function audit(
   evidence: readonly EvidenceRow[],
   claims: readonly Claim[],
   claimEvidence?: ReadonlyMap<string, readonly EvidenceRow[]>,
+  claimTags?: ClaimTagIndex,
 ): Finding[] {
-  return claims
-    .filter((claim) => claim.confirmed)
-    .map((claim) => {
-      const scoped = claimEvidence?.get(claim.id) ?? evidence;
-      return buildFinding(claim, buildCoverage(scoped, claim));
-    });
+  return auditWithCoverage(evidence, claims, claimEvidence, { claimTags }).findings;
+}
+
+/**
+ * The same composition as `audit`, but it also returns the coverage it
+ * computed, so a caller that needs the detail (the Worker attaches it to each
+ * finding) does not compute the matrix a second time.
+ */
+export function auditWithCoverage(
+  evidence: readonly EvidenceRow[],
+  claims: readonly Claim[],
+  claimEvidence?: ReadonlyMap<string, readonly EvidenceRow[]>,
+  options: CoverageOptions = {},
+): {
+  readonly findings: Finding[];
+  readonly coverageByClaim: ReadonlyMap<string, Coverage>;
+} {
+  const findings: Finding[] = [];
+  const coverageByClaim = new Map<string, Coverage>();
+
+  for (const claim of claims) {
+    if (!claim.confirmed) continue;
+    const scoped = claimEvidence?.get(claim.id) ?? evidence;
+    const coverage = buildCoverage(scoped, claim, options);
+    coverageByClaim.set(claim.id, coverage);
+    findings.push(buildFinding(claim, coverage));
+  }
+
+  return { findings, coverageByClaim };
 }

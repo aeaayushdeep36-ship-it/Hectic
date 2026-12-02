@@ -1,5 +1,12 @@
 import { NextResponse } from "next/server";
-import { checkRequest, payloadTooLarge, publicError, readJsonObject } from "../../../../../lib/http";
+import {
+  checkRequest,
+  isRateLimitedFor,
+  payloadTooLarge,
+  publicError,
+  readJsonObject,
+  tooManyRequests,
+} from "../../../../../lib/http";
 import { guard } from "../../../../../lib/guard";
 import { createClaimInputSchema } from "../../../../../lib/schemas";
 import { createClaim, listClaims } from "../../../../../server/store";
@@ -14,7 +21,7 @@ export async function GET(
   if (refused) return refused;
 
   const { slug } = await context.params;
-  return NextResponse.json({ claims: listClaims(slug) });
+  return NextResponse.json({ claims: await listClaims(slug) });
 }
 
 export async function POST(
@@ -23,6 +30,13 @@ export async function POST(
 ) {
   const refused = checkRequest(request, { json: true });
   if (refused) return refused;
+
+  // Creating a claim triggers a full engine recompute plus a per-evidence-row
+  // write loop. That cost is real whatever provider is selected, so the route
+  // is metered per caller instead of being left unmetered.
+  if (isRateLimitedFor(request, "claims", 30)) {
+    return tooManyRequests();
+  }
 
   const { slug } = await context.params;
   const body = await readJsonObject(request);
@@ -41,7 +55,7 @@ export async function POST(
   try {
     // Claims are third-party-adjacent free text: redact before they are stored
     // or ever reach a provider, exactly as the formaliser does for its input.
-    const claim = createClaim(slug, {
+    const claim = await createClaim(slug, {
       ...input,
       rawText: guard(input.rawText).redacted,
       population: guard(input.population).redacted,

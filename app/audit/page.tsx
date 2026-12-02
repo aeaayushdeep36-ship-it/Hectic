@@ -10,6 +10,7 @@ import {
   setDoc,
   where,
 } from "firebase/firestore";
+import { sendEmailVerification } from "firebase/auth";
 import { motion } from "framer-motion";
 import {
   CheckCircle2,
@@ -48,15 +49,18 @@ import {
   validateCsvFileMeta,
 } from "@/lib/account-validation";
 import { getFirebaseDb } from "@/lib/firebase";
-import { contentHash } from "@/lib/hash";
+import { contentHashClient } from "@/lib/hash-client";
 import { LEVEL_LABELS } from "@/lib/levels";
-import { parseRosterUpload, type RosterUploadPreview } from "@/lib/roster-upload";
-import type { Claim, EvidenceLevel, EvidenceRow } from "@/lib/types";
+import {
+  parseEvidenceLocally,
+  parseRosterUpload,
+  type RosterUploadPreview,
+} from "@/lib/roster-upload";
+import type { Claim, EvidenceLevel, EvidenceRow, Role } from "@/lib/types";
 import {
   EVIDENCE_TYPE_TO_LEVEL,
   LEVEL_TO_EVIDENCE_TYPE,
-  formaliseClaimViaWorker,
-  parseEvidenceViaWorker,
+  formaliseClaim,
   runAuditViaWorker,
   validateFalsifierViaWorker,
   type WorkerAuditResponse,
@@ -68,6 +72,36 @@ interface UserWorkspace {
   name: string;
   contextNote: string | null;
   createdAt: number;
+}
+
+const VALID_ROLES: readonly Role[] = ["economic", "technical", "user", "influencer", "none"];
+
+function splitList(value: string): string[] {
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/** Firestore may store the spec as a map or as a JSON string. */
+function parsePopulationSpec(raw: unknown): Claim["populationSpec"] {
+  let value = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value) as unknown;
+    } catch {
+      return {};
+    }
+  }
+  if (!value || typeof value !== "object") return {};
+  const spec = value as { segments?: unknown; roles?: unknown };
+  const segments = Array.isArray(spec.segments)
+    ? spec.segments.filter((item): item is string => typeof item === "string")
+    : [];
+  const roles = Array.isArray(spec.roles)
+    ? spec.roles.filter((item): item is Role => VALID_ROLES.includes(item as Role))
+    : [];
+  return { segments, roles };
 }
 
 const STARTER_CSV = `id,orgId,alias,segment,role,channel,relationship,evidenceType,date,durationMin,notes
@@ -116,7 +150,7 @@ function computeScrollRatio(el: HTMLElement): number {
 }
 
 export default function UserAuditStudioPage() {
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, signOut } = useAuth();
   const sampleWorkspaces = useContext(WorkspaceNavContext);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -142,6 +176,18 @@ export default function UserAuditStudioPage() {
   const [auditResult, setAuditResult] = useState<WorkerAuditResponse | null>(null);
   const [loadingData, setLoadingData] = useState(false);
 
+  // The export gate, applied to this path's print/export action.
+  //
+  // The /audit studio has no resolution state of its own — resolutions live
+  // against a run, and this page renders the Worker's verdicts directly — so
+  // any finding that is not SUPPORTED here is unresolved by definition. The
+  // statement must not be presented or printed as verified until every
+  // finding is SUPPORTED, exactly as the API's export gate requires.
+  const unresolvedAuditFindings = useMemo(
+    () => (auditResult?.findings ?? []).filter((f) => f.kind !== "SUPPORTED"),
+    [auditResult],
+  );
+
   // Golden scroll-progress indicators (0..1)
   const [evidenceScroll, setEvidenceScroll] = useState(0.15);
   const [claimsScroll, setClaimsScroll] = useState(0.15);
@@ -157,6 +203,8 @@ export default function UserAuditStudioPage() {
   const [rawClaim, setRawClaim] = useState("");
   const [population, setPopulation] = useState("");
   const [predicate, setPredicate] = useState("");
+  const [targetSegments, setTargetSegments] = useState("");
+  const [targetRoles, setTargetRoles] = useState("");
   const [kind, setKind] = useState<Claim["kind"]>("willingness_to_pay");
   const [claimType, setClaimType] = useState<Claim["claimType"]>("theme");
   const [claimedLevel, setClaimedLevel] = useState<EvidenceLevel>(6);
@@ -166,6 +214,8 @@ export default function UserAuditStudioPage() {
   const [savingClaim, setSavingClaim] = useState(false);
   const [claimMsg, setClaimMsg] = useState<string | null>(null);
   const [claimErr, setClaimErr] = useState<string | null>(null);
+  const [resendBusy, setResendBusy] = useState(false);
+  const [resendMsg, setResendMsg] = useState<string | null>(null);
 
   // Audit execution & falsifier check state
   const [runningAudit, setRunningAudit] = useState(false);
@@ -187,6 +237,8 @@ export default function UserAuditStudioPage() {
     setRawClaim("");
     setPopulation("");
     setPredicate("");
+    setTargetSegments("");
+    setTargetRoles("");
     setKind("willingness_to_pay");
     setClaimType("theme");
     setClaimedLevel(6);
@@ -323,7 +375,7 @@ export default function UserAuditStudioPage() {
             ordinal: typeof c.ordinal === "number" ? c.ordinal : idx,
             rawText: String(c.rawText ?? ""),
             population: String(c.population ?? ""),
-            populationSpec: {},
+            populationSpec: parsePopulationSpec(c.populationSpec),
             predicate: String(c.predicate ?? ""),
             kind: (c.kind as Claim["kind"]) ?? "pain",
             claimType: (c.claimType as Claim["claimType"]) ?? "theme",
@@ -520,7 +572,7 @@ export default function UserAuditStudioPage() {
     setImportErr(null);
     setImportMsg(null);
     try {
-      const parsed = await parseEvidenceViaWorker(csvPreview.csv);
+      const parsed = parseEvidenceLocally(csvPreview.csv);
       if (parsed.rows.length === 0) {
         setImportErr(
           parsed.errors[0]?.reason ?? "No valid rows could be parsed from this CSV.",
@@ -542,7 +594,8 @@ export default function UserAuditStudioPage() {
           relationship: row.relationship,
           evidenceType: LEVEL_TO_EVIDENCE_TYPE[row.evidenceType] ?? "L2_stated",
           durationMin: row.durationMin,
-          notesRaw: row.notes,
+          // Raw notes never leave the device; only the redacted form is stored.
+          notesRaw: null,
           notesRedacted: row.notes,
           importBatch: parsed.batchId,
           createdAt: now,
@@ -581,13 +634,21 @@ export default function UserAuditStudioPage() {
     setClaimErr(null);
     setClaimMsg(null);
     try {
-      const res = await formaliseClaimViaWorker(rawClaim.trim());
+      const res = await formaliseClaim(rawClaim.trim(), activeWorkspace?.slug);
       setPopulation(res.population);
       setPredicate(res.predicate);
       setKind(res.kind);
       setClaimType(res.claimType);
-      setClaimedLevel(res.claimedLevel);
-      setClaimMsg("Claim formalised. Review fields below and click Add Claim.");
+      if (res.claimedLevel) setClaimedLevel(res.claimedLevel);
+      if (!targetSegments && availableSegments.length > 0) {
+        setTargetSegments(availableSegments.join(", "));
+      }
+      if (!targetRoles && availableRoles.length > 0) {
+        setTargetRoles(availableRoles.join(", "));
+      }
+      setClaimMsg(
+        `Claim formalised with ${res.providerId ?? "mock"}. Review fields below and click Add Claim.`,
+      );
     } catch (err) {
       setClaimErr(err instanceof Error ? err.message : "Could not formalise claim.");
     } finally {
@@ -620,6 +681,10 @@ export default function UserAuditStudioPage() {
 
     const obsK = claimType === "prevalence" ? Number.parseInt(observedK, 10) : null;
     const obsN = claimType === "prevalence" ? Number.parseInt(observedN, 10) : null;
+    const specSegments = splitList(targetSegments);
+    const specRoles = splitList(targetRoles).filter((role): role is Role =>
+      VALID_ROLES.includes(role as Role),
+    );
 
     setSavingClaim(true);
     setClaimErr(null);
@@ -633,7 +698,7 @@ export default function UserAuditStudioPage() {
         ordinal,
         rawText: rawClaim.trim(),
         population: population.trim(),
-        populationSpec: { segments: [], roles: [] },
+        populationSpec: { segments: specSegments, roles: specRoles },
         predicate: predicate.trim(),
         kind,
         claimType,
@@ -653,7 +718,7 @@ export default function UserAuditStudioPage() {
         ordinal,
         rawText: rawClaim.trim(),
         population: population.trim(),
-        populationSpec: {},
+        populationSpec: { segments: specSegments, roles: specRoles },
         predicate: predicate.trim(),
         kind,
         claimType,
@@ -666,6 +731,8 @@ export default function UserAuditStudioPage() {
       setRawClaim("");
       setPopulation("");
       setPredicate("");
+      setTargetSegments("");
+      setTargetRoles("");
       setObservedK("");
       setObservedN("");
       setClaimMsg("Claim added to audit.");
@@ -682,6 +749,20 @@ export default function UserAuditStudioPage() {
     if (!db) return;
     await deleteDoc(doc(db, "workspaces", activeId, "claims", claimId));
     setClaims((prev) => prev.filter((c) => c.id !== claimId));
+  }
+
+  async function resendVerification() {
+    if (!user) return;
+    setResendBusy(true);
+    setResendMsg(null);
+    try {
+      await sendEmailVerification(user);
+      setResendMsg("Verification email sent. Check your inbox and spam folder.");
+    } catch {
+      setResendMsg("Could not send the email. Wait a minute and try again.");
+    } finally {
+      setResendBusy(false);
+    }
   }
 
   async function handleRunAudit() {
@@ -704,12 +785,14 @@ export default function UserAuditStudioPage() {
         const now = Date.now();
         const runId = `run_${now.toString(36)}`;
         const blocked = res.findings.some((f) => f.kind !== "SUPPORTED");
+        // Bind the run to the actual rows, not just their counts.
+        const inputHash = await contentHashClient({ evidence, claims });
         await setDoc(doc(db, "workspaces", activeId, "runs", runId), {
           workspaceId: activeId,
           status: blocked ? "BLOCKED" : "ANALYSED",
           engineVersion: res.engineVersion,
           thresholdVersion: res.thresholdVersion,
-          inputHash: contentHash({ evidenceCount: evidence.length, claimCount: claims.length }),
+          inputHash,
           findingHash: res.findingHash,
           providerId: "deterministic",
           modelId: null,
@@ -803,6 +886,75 @@ export default function UserAuditStudioPage() {
   const orgCount = useMemo(() => new Set(evidence.map((e) => e.orgId)).size, [evidence]);
   const maxLadder = Math.max(1, ...Object.values(ladderCounts));
   const step3Unlocked = evidence.length > 0;
+
+  const availableSegments = useMemo(
+    () => [...new Set(evidence.map((row) => row.segment).filter(Boolean))].sort(),
+    [evidence],
+  );
+  const availableRoles = useMemo(
+    () => [...new Set(evidence.map((row) => row.role).filter(Boolean))].sort(),
+    [evidence],
+  );
+
+  // Unverified-email gate: the account exists, but the address is not proven.
+  if (user && !user.emailVerified) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+        <header className="h-16 border-b border-[var(--border-hair)] px-8 flex items-center justify-between">
+          <Link href="/" className="flex items-center gap-3 no-underline">
+            <HecticLogo size={28} />
+            <span className="font-display text-[24px] leading-none text-[var(--ink-primary)]">Hectic</span>
+          </Link>
+          <div className="flex items-center gap-3">
+            <ThemeToggle />
+            <AuthBar />
+          </div>
+        </header>
+        <main className="flex-1 flex items-center justify-center px-6">
+          <div className="w-full max-w-[480px] bg-[var(--bg-surface)] border border-[var(--border-hair)] p-8 space-y-5">
+            <p className="font-mono-tabular text-[11px] uppercase tracking-[0.12em] text-[var(--accent-text)]">
+              VERIFY YOUR EMAIL
+            </p>
+            <h1 className="font-display text-[30px] leading-[1.08] text-[var(--ink-primary)]">
+              Confirm your address to open the audit
+            </h1>
+            <p className="text-[13px] leading-[1.6] text-[var(--ink-secondary)]">
+              We sent a verification link to{" "}
+              <span className="text-[var(--ink-primary)]">{user.email ?? "your email"}</span>.
+              Verify it, then reload this page.
+            </p>
+            {resendMsg && (
+              <p className="font-mono-tabular text-[11px] text-[var(--ink-secondary)]">{resendMsg}</p>
+            )}
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => void resendVerification()}
+                disabled={resendBusy}
+                className="px-4 py-2.5 bg-[var(--cta-bg)] text-[var(--cta-text)] text-[13px] font-medium rounded-[2px] cursor-pointer disabled:opacity-50"
+              >
+                {resendBusy ? "Sending…" : "Resend verification email"}
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="px-4 py-2.5 border border-[var(--border-elevated)] text-[12px] text-[var(--ink-secondary)] rounded-[2px] cursor-pointer"
+              >
+                I&apos;ve verified — reload
+              </button>
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="text-[12px] text-[var(--ink-muted)] underline cursor-pointer"
+              >
+                Sign out
+              </button>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   // Unauthenticated gate
   if (!authLoading && !user) {
@@ -994,8 +1146,8 @@ export default function UserAuditStudioPage() {
           {/* Create Workspace Form */}
           {(creatingOpen || !activeWorkspace) && (
             <motion.section
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
+              initial={{ y: 6 }}
+              animate={{ y: 0 }}
               className="bg-[var(--bg-surface)] border border-[var(--border-hair)] p-8"
             >
               <p className="font-mono-tabular text-[11px] uppercase tracking-[0.12em] text-[var(--accent-text)] mb-2">
@@ -1121,6 +1273,7 @@ export default function UserAuditStudioPage() {
                   </div>
 
                   <div
+                    data-testid="roster-dropzone"
                     onDragOver={(e) => {
                       e.preventDefault();
                       setIsDragging(true);
@@ -1136,6 +1289,7 @@ export default function UserAuditStudioPage() {
                   >
                     <input
                       ref={fileRef}
+                      data-testid="file-upload"
                       type="file"
                       accept=".csv,text/csv"
                       onChange={onFileInput}
@@ -1145,6 +1299,17 @@ export default function UserAuditStudioPage() {
                     <p className="text-[13px] text-[var(--ink-primary)]">
                       Drop valid .csv roster here or click to browse
                     </p>
+                    <button
+                      type="button"
+                      data-testid="file-select-button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        fileRef.current?.click();
+                      }}
+                      className="mt-2 font-mono-tabular text-[11px] text-[var(--ink-primary)] underline cursor-pointer"
+                    >
+                      Choose a .csv file
+                    </button>
                     <p className="mt-1 font-mono-tabular text-[11px] text-[var(--ink-muted)]">
                       Required .csv columns: id, orgId, alias, segment, role, channel, relationship, evidenceType, date
                     </p>
@@ -1242,14 +1407,14 @@ export default function UserAuditStudioPage() {
                 </section>
 
                 {/* Step 03: Formalise & Add Claims (Locked until valid CSV imported) */}
-                <section
-                  className={`lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-hair)] p-6 space-y-4 transition-opacity ${
-                    step3Unlocked ? "opacity-100" : "opacity-60"
-                  }`}
-                >
+                <section className="lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-hair)] p-6 space-y-4">
                   <div className="flex items-center justify-between">
-                    <span className="font-mono-tabular text-[11px] uppercase tracking-[0.1em] text-[var(--accent-text)]">
-                      03 · FORMALISE &amp; ADD CLAIMS
+                    <span
+                      className={`font-mono-tabular text-[11px] uppercase tracking-[0.1em] transition-colors ${
+                        step3Unlocked ? "text-[var(--accent-text)]" : "text-[var(--ink-secondary)]"
+                      }`}
+                    >
+                      03 · FORMALISE & ADD CLAIMS
                     </span>
                     {!step3Unlocked && (
                       <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10px] text-[var(--status-amber)]">
@@ -1331,6 +1496,47 @@ export default function UserAuditStudioPage() {
                         />
                       </div>
                     </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="claim-segments"
+                          className="block font-mono-tabular text-[11px] uppercase text-[var(--ink-secondary)] mb-1"
+                        >
+                          Target Segments (comma-separated)
+                        </label>
+                        <input
+                          id="claim-segments"
+                          type="text"
+                          disabled={!step3Unlocked}
+                          value={targetSegments}
+                          onChange={(e) => setTargetSegments(e.target.value)}
+                          placeholder={availableSegments.join(", ") || "e.g. Clinics"}
+                          className="w-full px-3 py-2 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] text-[12px] text-[var(--ink-primary)] focus:border-[var(--accent-graphic)] focus:outline-none disabled:cursor-not-allowed"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="claim-roles"
+                          className="block font-mono-tabular text-[11px] uppercase text-[var(--ink-secondary)] mb-1"
+                        >
+                          Target Roles (comma-separated)
+                        </label>
+                        <input
+                          id="claim-roles"
+                          type="text"
+                          disabled={!step3Unlocked}
+                          value={targetRoles}
+                          onChange={(e) => setTargetRoles(e.target.value)}
+                          placeholder={availableRoles.join(", ") || "e.g. economic"}
+                          className="w-full px-3 py-2 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] text-[12px] text-[var(--ink-primary)] focus:border-[var(--accent-graphic)] focus:outline-none disabled:cursor-not-allowed"
+                        />
+                      </div>
+                    </div>
+                    <p className="font-mono-tabular text-[10px] text-[var(--ink-muted)]">
+                      Only matching segments and roles count toward this claim. Leave both blank to
+                      count every imported row.
+                    </p>
 
                     <div className="grid grid-cols-3 gap-3">
                       <div>
@@ -1522,8 +1728,16 @@ export default function UserAuditStudioPage() {
                 <section id="runs" className="bg-[var(--bg-surface)] border border-[var(--border-hair)] p-8 space-y-6">
                   <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-hair)] pb-5">
                     <div>
-                      <p className="font-mono-tabular text-[11px] uppercase tracking-[0.12em] text-[var(--status-emerald)]">
-                        04 · DETERMINISTIC EVIDENCE STATEMENT (SAVED)
+                      <p
+                        className={`font-mono-tabular text-[11px] uppercase tracking-[0.12em] ${
+                          unresolvedAuditFindings.length === 0
+                            ? "text-[var(--status-emerald)]"
+                            : "text-[var(--status-crimson)]"
+                        }`}
+                      >
+                        {unresolvedAuditFindings.length === 0
+                          ? "04 · DETERMINISTIC EVIDENCE STATEMENT (SAVED)"
+                          : "04 · DETERMINISTIC EVIDENCE STATEMENT (DRAFT — NOT VERIFIED)"}
                       </p>
                       <h2 className="font-display text-[28px] text-[var(--ink-primary)] mt-1">
                         Audit Verdicts &amp; Cryptographic Digest
@@ -1534,13 +1748,35 @@ export default function UserAuditStudioPage() {
                     </div>
                     <button
                       type="button"
+                      data-testid="print-statement"
+                      disabled={unresolvedAuditFindings.length > 0}
                       onClick={() => window.print()}
-                      className="flex items-center gap-2 px-4 py-2 border border-[var(--border-elevated)] text-[12px] text-[var(--ink-primary)] hover:border-[var(--accent-graphic)] rounded-[2px] cursor-pointer"
+                      title={
+                        unresolvedAuditFindings.length > 0
+                          ? `${unresolvedAuditFindings.length} blocking checkpoint(s) remaining — resolve every finding before printing`
+                          : "Print / Export PDF"
+                      }
+                      className={`flex items-center gap-2 px-4 py-2 border text-[12px] rounded-[2px] ${
+                        unresolvedAuditFindings.length > 0
+                          ? "border-[var(--status-crimson-border)] text-[var(--status-crimson)] cursor-not-allowed opacity-60"
+                          : "border-[var(--border-elevated)] text-[var(--ink-primary)] hover:border-[var(--accent-graphic)] cursor-pointer"
+                      }`}
                     >
                       <Printer size={14} />
                       Print / Export PDF
                     </button>
                   </div>
+
+                  {unresolvedAuditFindings.length > 0 && (
+                    <div
+                      role="status"
+                      className="px-4 py-3 bg-[var(--status-crimson-bg)] border border-[var(--status-crimson-border)] text-[var(--status-crimson)] font-mono-tabular text-[12px]"
+                    >
+                      DRAFT — NOT VERIFIED · {unresolvedAuditFindings.length} blocking checkpoint(s)
+                      remaining. Every finding must be SUPPORTED before this statement can be printed or
+                      exported.
+                    </div>
+                  )}
 
                   <div className="space-y-4">
                     {auditResult.findings.map((f) => {

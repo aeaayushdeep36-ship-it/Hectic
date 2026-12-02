@@ -1,12 +1,11 @@
 /**
- * Store tests must never touch the developer's real hectic.db. Point every
- * worker at an isolated file before any module (notably db/client.ts) loads.
+ * The test suite never reaches Firestore.
+ *
+ * There is no emulator and no credentials in CI, so the store is replaced with
+ * the in-memory implementation before any test file loads. The behaviour under
+ * test is the behaviour the Firestore store implements.
  */
-import { mkdtempSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { MemoryStore } from "../server/memory-store";
+import { setStore } from "../server/store";
 
-process.env.HECTIC_DB ??= path.join(
-  mkdtempSync(path.join(os.tmpdir(), "hectic-test-")),
-  "hectic.db",
-);
+setStore(new MemoryStore());

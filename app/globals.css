@@ -19,7 +19,12 @@
   --border-subtle: rgba(255, 255, 255, 0.07);
   --ink-primary: #f5f6f8;
   --ink-secondary: #9ca3af;
-  --ink-muted: #64748b;
+  /* WCAG 2 AA needs 4.5:1 for text below 18.66px. #64748b reached only
+     3.73:1 on --bg-elevated (#15181f), so small muted labels failed on every
+     dark surface they were rendered on. #7f8da3 measures 5.28:1 on
+     --bg-elevated and 5.66:1 on --bg-surface — the worst case is now
+     comfortably above the threshold on every surface. */
+  --ink-muted: #7f8da3;
   --ink-sheet: #0f172a;
   --cta-bg: #d4af6a;
   --cta-text: #08090b;
@@ -58,7 +63,10 @@
   --border-subtle: #ddd9d0;
   --ink-primary: #0e1116;
   --ink-secondary: #4b5563;
-  --ink-muted: #6b7280;
+  /* The light theme's muted token failed the same way: #6b7280 reached only
+     4.10:1 on --bg-surface (#efece6). #5f6875 measures 4.78:1 there and
+     5.17:1 on --bg-canvas. */
+  --ink-muted: #5f6875;
   --ink-sheet: #0e1116;
   --cta-bg: #0e1116;
   --cta-text: #f7f6f2;

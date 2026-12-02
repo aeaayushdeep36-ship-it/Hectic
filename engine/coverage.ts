@@ -8,6 +8,7 @@
 
 import type {
   Claim,
+  ClaimTag,
   Coverage,
   CoverageCell,
   CoverageDiagnostics,
@@ -54,14 +55,47 @@ interface OrgAccumulator {
   channelsInPop: Set<string>;
 }
 
+export interface CoverageOptions {
+  /**
+   * Maximum number of matrix cells to materialise. The matrix is the only
+   * part of the coverage whose size is set by the caller's data (distinct
+   * segments x distinct roles), so a transport that must bound its response
+   * caps it here. Counts, levels and diagnostics are never affected.
+   */
+  readonly maxCells?: number;
+  /**
+   * The founder's judgements about the rows, per claim: claim id -> (row id
+   * -> tag). Polarity is a property of the (row, claim) pair, so it cannot
+   * live on the row itself; a row may support one claim and contradict
+   * another.
+   *
+   * F-06: a row the founder marked as not bearing on the claim is skipped,
+   * and a row the founder marked as contradicting it can downgrade the
+   * finding. A row with no tag keeps defaulting to support, because the
+   * founder's own import is the support assertion — but that default is an
+   * explicit decision here, not a consequence of a field nobody reads.
+   */
+  readonly claimTags?: ReadonlyMap<string, ReadonlyMap<string, ClaimTag>>;
+}
+
+/** The tags recorded for one claim, if the caller supplied any. */
+function tagsForClaim(
+  options: CoverageOptions,
+  claim: Claim,
+): ReadonlyMap<string, ClaimTag> | undefined {
+  return options.claimTags?.get(claim.id);
+}
+
 export function buildCoverage(
   evidence: readonly EvidenceRow[],
   claim: Claim,
+  options: CoverageOptions = {},
 ): Coverage {
   const orgs = new Map<string, OrgAccumulator>();
   const segments = new Set<string>();
   const roles = new Set<Role>();
   const channelCounts: Record<string, number> = {};
+  const claimTags = tagsForClaim(options, claim);
 
   let networkRows = 0;
   let inPopulationNetworkRows = 0;
@@ -77,6 +111,10 @@ export function buildCoverage(
     if (row.claimIds && row.claimIds.length > 0 && !row.claimIds.includes(claim.id)) {
       continue;
     }
+
+    const tag = claimTags?.get(row.id);
+    // F-06: the founder marked this row as not bearing on this claim.
+    if (tag && !tag.bearsOn) continue;
 
     segments.add(row.segment);
     roles.add(row.role);
@@ -97,12 +135,15 @@ export function buildCoverage(
     cell.orgIds.add(row.orgId);
 
     const inPopulation = isInPopulation(row, claim);
-    const isContradiction = row.polarity === "contradicts";
+    // The tag is the claim-scoped judgement; the row's own polarity is the
+    // fallback for callers that have no tags. "ambiguous" is neither support
+    // nor contradiction.
+    const polarity = tag?.polarity ?? row.polarity ?? "supports";
+    const isContradiction = polarity === "contradicts";
+    const isSupport = polarity === "supports";
     // F-01: L5 (contingent investor commitment) never validates a customer claim.
     const customerLevel =
-      inPopulation && !isContradiction && row.evidenceType !== 5
-        ? row.evidenceType
-        : null;
+      inPopulation && isSupport && row.evidenceType !== 5 ? row.evidenceType : null;
 
     if (inPopulation) inPopulationRows += 1;
     if (row.relationship === "founder_network") {
@@ -172,9 +213,17 @@ export function buildCoverage(
   const matrix: CoverageCell[] = [];
   const declaredSegmentSet = new Set(declaredSegments.map(norm));
   const declaredRoleSet = new Set(declaredRoles.map(norm));
+  const maxCells = options.maxCells ?? Number.POSITIVE_INFINITY;
+  const sortedSegments = [...segments].sort();
+  const sortedRoles = [...roles].sort();
+  let matrixTruncated = false;
 
-  for (const segment of [...segments].sort()) {
-    for (const role of [...roles].sort()) {
+  for (const segment of sortedSegments) {
+    for (const role of sortedRoles) {
+      if (matrix.length >= maxCells) {
+        matrixTruncated = true;
+        break;
+      }
       const cell = cellMap.get(`${segment}\0${role}`);
       const isDeclaredTarget =
         (declaredSegmentSet.size === 0 || declaredSegmentSet.has(norm(segment))) &&
@@ -194,6 +243,7 @@ export function buildCoverage(
         orgs: cell.orgIds.size,
       });
     }
+    if (matrixTruncated) break;
   }
 
   const largestChannelCount = Math.max(0, ...Object.values(channelCounts));
@@ -223,6 +273,7 @@ export function buildCoverage(
     allOrgsByLevel,
     orgsByLevel,
     matrix,
+    matrixTruncated,
     diagnostics,
   };
 }

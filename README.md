@@ -27,7 +27,7 @@ The verdict has three parts — evidence type, support, and precision — and is
 
 ## Stack
 
-Node 22+ · Next.js (App Router) · TypeScript strict · Tailwind · SQLite via better-sqlite3 + Drizzle · Zod · Papa Parse (CSV) · Vitest + fast-check + Playwright + axe-core · ESLint. A [`.npmrc`](.npmrc) skips install scripts because every native dependency ships a prebuilt binary; `npm ci` needs no C++ toolchain.
+Node 22+ · Next.js (App Router) · TypeScript strict · Tailwind · Firebase (Firestore through the Admin SDK on the server, the web SDK in the browser) · Zod · Papa Parse (CSV) · Vitest + fast-check + Playwright + axe-core · ESLint. There is no local database: the server store reads and writes Firestore, and an offline in-memory store backs local development, the test suite and the build whenever no Firestore credentials are present.
 
 LLM runtimes, all free-tier or open-weight: Gemini `gemini-flash-lite-latest` · Groq `qwen/qwen3.8-27b` · Ollama `qwen2.5:7b` · optional OpenRouter `google/gemma-4-31b-it:free` · in-repo mock provider.
 
@@ -52,11 +52,10 @@ Background research is in [`research/`](research/): the competitive analysis tha
 
 ```bash
 npm ci
-npm run db:reset
 npm run dev
 ```
 
-These three commands were rehearsed in a clean copy with no `node_modules`, no
+These two commands were rehearsed in a clean copy with no `node_modules`, no
 database and no environment file. Open <http://localhost:3000>. Four synthetic
 demo workspaces are seeded from the hand-computed fixtures. Then:
 
@@ -65,14 +64,20 @@ npm run check        # secret scan, lint, typecheck, full unit suite, engine pur
 npm run eval:gate    # agent fixtures; fails CI on schema-invalid output or >10% fallback
 npm run eval:live    # 10 repetitions per configured real model + chaos; writes docs/eval-live.md
 npm run demo:rehearse # golden fixture against mock + injected chaos; real providers if configured
-npm run build        # rehearsal is a hard prerequisite, then production build
+npm run build        # offline rehearsal (mock + chaos) is a hard prerequisite, then production build
+npm run build:static # Cloudflare Pages export (parks server-only routes, then restores them)
 npm run test:e2e     # 4 spec files / 12 Playwright tests with axe; temporary webServer
 npm run a11y:lighthouse # numeric Lighthouse accessibility gate (>95)
 npm run measure:time-saved # reproducible 20-row browser timing
 npm run audit -- --roster fixtures/underpowered/roster.csv --claims fixtures/underpowered/claims.json
 ```
 
-Hosted deployment is deliberately out of scope; the local path is the full product.
+The **Node server** (`npm run dev`, or `npm run build && npm start`) is the full
+product: it is the only path that calls the configured Gemini/Groq models. The
+**static Cloudflare Pages export** (`npm run build:static`) ships the account app
+(`/audit`, `/signin`, `/profile`, the seeded demo workspaces) with Firebase Auth
+and Firestore, but its claim formaliser falls back to the deterministic template:
+provider keys must never be shipped to a public browser or Worker.
 
 ### Using Gemini + Groq (two real models)
 
@@ -80,8 +85,9 @@ Copy `.env.example` to the gitignored `.env.local`, then paste keys after
 `GEMINI_API_KEY=` and `GROQ_API_KEY=`. The shipped defaults are
 `GEMINI_MODEL=gemini-flash-lite-latest` and `GROQ_MODEL=qwen/qwen3.8-27b`;
 change the `*_MODEL` lines only to pin a different free model.
-`LLM_PROVIDER=gemini` makes Gemini the app default. With no `.env.local` at all,
-the offline mock is the safe default and no command asks for a credential.
+With no `LLM_PROVIDER`, the first configured provider (Gemini, then Groq,
+OpenRouter, Ollama) becomes the app default. With no `.env.local` at all, the
+offline mock is the safe default and no command asks for a credential.
 
 The requested `gemini-4-hydrogen` model was probed but its free tier allows only
 20 requests/day; this gate needs 10 repetitions × 4 agent calls = 40 calls, so

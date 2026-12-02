@@ -20,13 +20,62 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # The submitted branch must carry the controls the audit verified. An
+      # untracked security file is invisible to the checkout, so it is checked
+      # by name and by git index membership before anything else runs.
+      - name: Security-critical files are present and tracked
+        run: |
+          set -euo pipefail
+          failed=0
+          for file in public/_headers lib/hash-client.ts lib/stable-stringify.ts scripts/next-build.mjs .github/workflows/ci.yml; do
+            if [ ! -f "$file" ]; then
+              echo "::error file=$file::missing security-critical file"
+              failed=1
+            elif ! git ls-files --error-unmatch "$file" >/dev/null 2>&1; then
+              echo "::error file=$file::security-critical file is not tracked by git"
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::commit the security-critical files before submitting the branch"
+            exit 1
+          fi
+      # Every script this workflow runs must exist, or the job dies late on a
+      # step nobody expected to fail. A script invoked with --if-present is
+      # optional and is skipped when the project no longer has it.
+      - name: Every CI script is declared in package.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const workflow = fs.readFileSync(".github/workflows/ci.yml", "utf8");
+            const used = new Map();
+            for (const line of workflow.split("\n")) {
+              for (const match of line.matchAll(/npm run ([A-Za-z0-9:_-]+)/g)) {
+                const optional = line.includes("--if-present");
+                used.set(match[1], optional ? used.get(match[1]) !== false : false);
+              }
+            }
+            const missing = [...used.entries()].filter(([name, optional]) => !optional && !pkg.scripts[name]).map(([name]) => name);
+            if (missing.length > 0) {
+              console.error("::error::CI runs scripts package.json does not define: " + missing.join(", "));
+              process.exit(1);
+            }
+            console.log("CI scripts declared: " + [...used.keys()].join(", "));
+          '
+      # The static export carries the security headers from public/_headers;
+      # this fails when the file is missing, incomplete or out of sync with
+      # the headers() block in next.config.ts.
+      - name: Static export headers are complete and in sync
+        run: node scripts/next-build.mjs --check-headers
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run check
       - run: npm run eval:gate
       - run: npm run eval:live
-      - run: npm run demo:rehearse
+      - run: npm run demo:rehearse -- --offline
+      - run: npm run build:static
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run a11y:lighthouse
-      - run: npm run db:reset
+      - run: npm run db:reset --if-present
       - run: npm run test:e2e

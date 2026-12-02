@@ -12,7 +12,7 @@ export async function GET(
   if (refused) return refused;
 
   const { id } = await context.params;
-  const run = getRun(id);
+  const run = await getRun(id);
   if (!run) return NextResponse.json({ error: "UNKNOWN_RUN" }, { status: 404 });
   return NextResponse.json({ run });
 }

@@ -1,8 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   checkRequest,
-  isMetered,
-  isRateLimited,
+  isRateLimitedFor,
   payloadTooLarge,
   publicError,
   readJsonObject,
@@ -27,15 +26,20 @@ export async function POST(
   const body = await readJsonObject(request);
   if (body === null) return payloadTooLarge();
 
+  // Provider selection is server policy: the body may only name a provider the
+  // server is willing to spend, and the model always comes from the catalog.
   const selection = parseProviderSelection(body, DEFAULT_RECOMPUTE_PROVIDER);
   if (!selection) {
     return NextResponse.json({ error: "INVALID_PROVIDER_SELECTION" }, { status: 400 });
   }
-  if (isMetered(selection.providerId) && isRateLimited("analysis", 10)) {
+  // A recompute re-runs the engine and writes a run, a finding set and an
+  // event: the cost is real whatever provider is selected, so the route is
+  // metered per caller instead of only when a live provider is chosen.
+  if (isRateLimitedFor(request, "recompute", 10)) {
     return tooManyRequests();
   }
   try {
-    const result = recompute(id, selection.providerId, selection.modelId);
+    const result = await recompute(id, selection.providerId, selection.modelId);
     return NextResponse.json(result);
   } catch (error) {
     return NextResponse.json(

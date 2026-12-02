@@ -17,14 +17,14 @@ export async function GET(
   if (refused) return refused;
 
   const { slug } = await context.params;
-  const workspace = getWorkspace(slug);
+  const workspace = await getWorkspace(slug);
   if (!workspace) {
     return NextResponse.json({ error: "UNKNOWN_WORKSPACE" }, { status: 404 });
   }
   return NextResponse.json({
     workspace,
-    claims: listClaims(slug),
-    matrix: workspaceMatrix(slug),
-    runs: listRuns(slug),
+    claims: await listClaims(slug),
+    matrix: await workspaceMatrix(slug),
+    runs: await listRuns(slug),
   });
 }

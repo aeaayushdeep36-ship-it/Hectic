@@ -7,14 +7,28 @@ import {
   listClaims,
   listRuns,
   listWorkspaces,
+  publishableWorkspaces,
   workspaceInputs,
   workspaceMatrix,
 } from "../../../server/store";
+import { DEMO_SLUGS } from "../../../server/demo-data";
 
-export const dynamic = "force-dynamic";
-
+// The demo workspaces are fixed fixtures, so they can be prerendered for the
+// static (Cloudflare Pages) export. Unknown slugs still render on demand in the
+// server build because `dynamicParams` defaults to true.
+//
+// The list is a constant: a build must never read (let alone write) the store,
+// and the demo slugs are known without one.
 export function generateStaticParams() {
-  return listWorkspaces().map((w) => ({ slug: w.slug }));
+  return DEMO_SLUGS.map((slug) => ({ slug }));
+}
+
+/**
+ * C1: the static export is the published artifact, and it may only carry demo
+ * content. `next.config.ts` uses the same signal to turn on `output: export`.
+ */
+function isStaticExport(): boolean {
+  return process.env.CF_PAGES === "1";
 }
 
 export default async function WorkspacePage({
@@ -23,22 +37,26 @@ export default async function WorkspacePage({
   params: Promise<{ slug: string }>;
 }) {
   const { slug } = await params;
-  const workspace = getWorkspace(slug);
+  const workspace = await getWorkspace(slug);
   if (!workspace) notFound();
+  // C1: a workspace that is not demo content is never published, whatever
+  // the store holds when the artifact is built.
+  if (isStaticExport() && !workspace.isDemo) notFound();
 
-  const allWorkspaces = listWorkspaces().map((w) => ({
+  const listed = isStaticExport() ? await publishableWorkspaces() : await listWorkspaces();
+  const allWorkspaces = listed.map((w) => ({
     name: w.name,
     slug: w.slug,
     runCount: w.runCount,
     runIds: [],
     isDemo: w.isDemo,
   }));
-  const claims = listClaims(slug);
-  const matrix = workspaceMatrix(slug);
-  const runs = listRuns(slug);
+  const claims = await listClaims(slug);
+  const matrix = await workspaceMatrix(slug);
+  const runs = await listRuns(slug);
   const latestRun = runs[0] ?? null;
 
-  const { rows } = workspaceInputs(slug);
+  const { rows } = await workspaceInputs(slug);
   const ladderCounts: Record<EvidenceLevel, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
   const channelCounts: Record<string, number> = {};
   const networkOrgs = new Set<string>();

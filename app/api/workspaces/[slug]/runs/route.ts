@@ -21,7 +21,7 @@ export async function GET(
   if (refused) return refused;
 
   const { slug } = await context.params;
-  return NextResponse.json({ runs: listRuns(slug) });
+  return NextResponse.json({ runs: await listRuns(slug) });
 }
 
 export async function POST(
@@ -43,7 +43,7 @@ export async function POST(
     return tooManyRequests();
   }
   try {
-    const run = createRun(slug, selection.providerId, selection.modelId);
+    const run = await createRun(slug, selection.providerId, selection.modelId);
     return NextResponse.json({ run }, { status: 201 });
   } catch (error) {
     return NextResponse.json(

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import {
   applyFix,
@@ -12,7 +12,6 @@ import {
 import { formalise } from "../agents/formaliser";
 import { checkFalsifier } from "../lib/falsifier";
 import { getProvider, type Completion, type Provider } from "../providers";
-import { seedDatabase } from "../db/seed-data";
 import { validateEmail } from "../lib/email-validation";
 import {
   validateClaimDraftText,
@@ -22,20 +21,11 @@ import {
   validatePasswordMatch,
   validatePersonName,
 } from "../lib/account-validation";
-import { sqlite } from "../db/client";
 import { relationshipFromDb, relationshipToDb } from "../server/mappers";
 import { createClaim, createRun, importEvidence } from "../server/store";
 import { POST as streamRun } from "../app/api/workspaces/[slug]/runs/stream/route";
 import { POST as resolveClaim } from "../app/api/runs/[id]/resolutions/route";
 import type { Claim, EvidenceRow } from "../lib/types";
-
-beforeAll(() => {
-  seedDatabase();
-});
-
-afterAll(() => {
-  sqlite.close();
-});
 
 const baseClaim = (overrides: Partial<Claim> = {}): Claim => ({
   id: "c-hard",
@@ -129,18 +119,18 @@ describe("mappers and provider hardening", () => {
 });
 
 describe("store and API hardening", () => {
-  it("rejects impossible calendar dates like 2026-02-31 on CSV import", () => {
+  it("rejects impossible calendar dates like 2026-02-31 on CSV import", async () => {
     const csv = [
       "id,orgId,alias,segment,role,channel,relationship,evidenceType,date,durationMin,notes",
       "bad-date-1,org-bd,BD,SMB retail,economic,linkedin,cold,2,2026-02-31,20,notes",
     ].join("\n");
-    const result = importEvidence("underpowered", csv);
+    const result = await importEvidence("underpowered", csv);
     expect(result.imported).toBe(0);
     expect(result.errors.some((e) => e.message === "Invalid date")).toBe(true);
   });
 
-  it("validates claim invariants at the service layer and tags existing evidence", () => {
-    expect(() =>
+  it("validates claim invariants at the service layer and tags existing evidence", async () => {
+    await expect(
       createClaim("clean", {
         rawText: "   ",
         population: "Founders",
@@ -151,9 +141,9 @@ describe("store and API hardening", () => {
         observed: null,
         precisionTolerance: null,
       }),
-    ).toThrow(/no text/i);
+    ).rejects.toThrow(/no text/i);
 
-    expect(() =>
+    await expect(
       createClaim("clean", {
         rawText: "Founders pay",
         population: "Founders",
@@ -164,9 +154,9 @@ describe("store and API hardening", () => {
         observed: { k: 5, n: 3 },
         precisionTolerance: null,
       }),
-    ).toThrow(/0 <= k <= n/);
+    ).rejects.toThrow(/0 <= k <= n/);
 
-    const created = createClaim("clean", {
+    const created = await createClaim("clean", {
       rawText: "Clinic managers pay for scheduling",
       population: "Clinic managers",
       predicate: "pay for scheduling",
@@ -177,7 +167,7 @@ describe("store and API hardening", () => {
       precisionTolerance: null,
     });
     expect(created.confirmed).toBe(true);
-    const run = createRun("clean");
+    const run = await createRun("clean");
     const finding = run.findings.find((f) => f.claimId === created.id);
     expect(finding).toBeDefined();
     expect(finding!.trace.tags.length).toBeGreaterThan(0);
@@ -195,7 +185,7 @@ describe("store and API hardening", () => {
   });
 
   it("returns 422 from resolutions route when a 40+ char falsifier lacks a measurable outcome", async () => {
-    const run = createRun("underpowered");
+    const run = await createRun("underpowered");
     const claimId = run.findings[0]!.claimId;
     const req = new Request(`http://localhost/api/runs/${run.id}/resolutions`, {
       method: "POST",
@@ -421,10 +411,14 @@ describe("account signup validation", () => {
     expect(validateMobileNumber("abc1234567")).toMatchObject({ ok: false });
   });
 
-  it("requires matching passwords of at least 6 characters", () => {
-    expect(validatePasswordMatch("secret123", "secret123")).toEqual({ ok: true, reason: null });
+  it("requires matching passwords of at least 12 characters", () => {
+    expect(validatePasswordMatch("correct-horse-battery", "correct-horse-battery")).toEqual({
+      ok: true,
+      reason: null,
+    });
     expect(validatePasswordMatch("12345", "12345")).toMatchObject({ ok: false });
-    expect(validatePasswordMatch("secret123", "secret124")).toMatchObject({
+    expect(validatePasswordMatch("short-pass", "short-pass")).toMatchObject({ ok: false });
+    expect(validatePasswordMatch("correct-horse-battery", "correct-horse-batteryx")).toMatchObject({
       ok: false,
       reason: "Passwords do not match. Please re-enter the same password.",
     });

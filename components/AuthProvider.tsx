@@ -24,11 +24,13 @@ async function syncUserProfile(user: User): Promise<void> {
     const ref = doc(db, "users", user.uid);
     const snap = await getDoc(ref);
     const now = Date.now();
+    const displayName = user.displayName ?? user.email?.split("@")[0] ?? "Founder";
     if (!snap.exists()) {
       await setDoc(ref, {
         uid: user.uid,
-        email: user.email ?? "",
-        displayName: user.displayName ?? user.email?.split("@")[0] ?? "Founder",
+        // An empty string is not a valid email under firestore.rules; omit it.
+        ...(user.email ? { email: user.email } : {}),
+        displayName,
         photoURL: user.photoURL ?? null,
         providerId: user.providerData[0]?.providerId ?? "password",
         createdAt: now,
@@ -38,16 +40,19 @@ async function syncUserProfile(user: User): Promise<void> {
       await setDoc(
         ref,
         {
-          email: user.email ?? "",
-          displayName: user.displayName ?? user.email?.split("@")[0] ?? "Founder",
+          ...(user.email ? { email: user.email } : {}),
+          displayName,
           photoURL: user.photoURL ?? null,
           updatedAt: now,
         },
         { merge: true },
       );
     }
-  } catch {
-    // Non-blocking profile sync
+  } catch (error) {
+    // Non-blocking, but visible in development instead of silently lost.
+    if (process.env.NODE_ENV !== "production") {
+      console.warn("Hectic: profile sync failed", error);
+    }
   }
 }
 

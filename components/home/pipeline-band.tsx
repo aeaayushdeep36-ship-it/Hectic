@@ -124,7 +124,7 @@ export function PipelineBand() {
                   className={`w-full text-left pl-5 py-2 border-l-2 transition-all duration-300 cursor-pointer ${
                     isActive
                       ? "border-[var(--accent-graphic)] opacity-100"
-                      : "border-transparent opacity-45 hover:opacity-80"
+                      : "border-transparent opacity-80 hover:opacity-95"
                   }`}
                 >
                   <div className="flex items-baseline gap-3 text-[15px]">
@@ -147,9 +147,9 @@ export function PipelineBand() {
               {activeIndex === 0 && (
                 <motion.div
                   key="stage-0"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
+                  initial={{ y: 6 }}
+                  animate={{ y: 0 }}
+                  exit={{ y: -6 }}
                   transition={{ duration: 0.22 }}
                   className="space-y-5"
                 >
@@ -182,9 +182,9 @@ export function PipelineBand() {
               {activeIndex === 1 && (
                 <motion.div
                   key="stage-1"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
+                  initial={{ y: 6 }}
+                  animate={{ y: 0 }}
+                  exit={{ y: -6 }}
                   transition={{ duration: 0.22 }}
                   className="space-y-5"
                 >
@@ -212,9 +212,9 @@ export function PipelineBand() {
               {activeIndex === 2 && (
                 <motion.div
                   key="stage-2"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
+                  initial={{ y: 6 }}
+                  animate={{ y: 0 }}
+                  exit={{ y: -6 }}
                   transition={{ duration: 0.22 }}
                   className="space-y-6"
                 >
@@ -226,7 +226,9 @@ export function PipelineBand() {
                     <table className="w-full border-collapse text-[12px]">
                       <thead>
                         <tr className="border-b border-[var(--border-hair)] text-[var(--ink-secondary)]">
-                          <th className="py-2.5 px-3 text-left font-normal w-28" />
+                          <th className="py-2.5 px-3 text-left font-normal w-28">
+                            <span className="sr-only">Role</span>
+                          </th>
                           <th className="py-2.5 px-3 text-center font-normal border-l border-[var(--border-hair)]">
                             Clinics
                           </th>
@@ -284,9 +286,9 @@ export function PipelineBand() {
               {activeIndex === 3 && (
                 <motion.div
                   key="stage-3"
-                  initial={{ opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
+                  initial={{ y: 6 }}
+                  animate={{ y: 0 }}
+                  exit={{ y: -6 }}
                   transition={{ duration: 0.22 }}
                   className="bg-[var(--bg-sheet)] text-[var(--ink-sheet)] border border-[var(--border-hair)] p-6 space-y-5 rounded-[2px]"
                 >

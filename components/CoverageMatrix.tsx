@@ -215,7 +215,7 @@ function MatrixCell({
           {isEmpty ? "—" : rows}
         </span>
         {!isEmpty && orgs > 0 ? (
-          <span aria-hidden="true" className="mono text-[10px] opacity-75">
+          <span aria-hidden="true" className="mono text-[10px]">
             {orgs} org{orgs === 1 ? "" : "s"}
           </span>
         ) : null}

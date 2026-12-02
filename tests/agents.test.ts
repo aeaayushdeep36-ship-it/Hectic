@@ -5,7 +5,7 @@ import { formalise, templateProposal } from "../agents/formaliser";
 import { tagRelevance, templateTag } from "../agents/relevance";
 import { explainFinding } from "../agents/explainer";
 import { composeStatement } from "../agents/statement";
-import { guard } from "../lib/guard";
+import { escapeSpreadsheetCell, guard } from "../lib/guard";
 import { parseRoster } from "../lib/csv";
 import { claimsFileSchema } from "../lib/schemas";
 import { verdictHash } from "../lib/hash";
@@ -52,8 +52,15 @@ describe("G1 — input guard", () => {
     expect(result.flags).toContain("EMAIL");
   });
 
-  it("strips spreadsheet formula prefixes", () => {
-    expect(guard("=cmd|'calc'!A0").redacted).not.toMatch(/^=/);
+  it("flags spreadsheet formula prefixes without corrupting the note", () => {
+    const result = guard("=cmd|'calc'!A0");
+    expect(result.flags).toContain("FORMULA");
+    expect(result.redacted).toBe("=cmd|'calc'!A0");
+    // Legitimate leading characters must survive.
+    expect(guard("-5% churn").redacted).toBe("-5% churn");
+    expect(guard("- pricing").redacted).toBe("- pricing");
+    // Escaping happens at the export boundary instead.
+    expect(escapeSpreadsheetCell("=cmd")).toBe("'=cmd");
   });
 });
 

@@ -1,24 +1,14 @@
 /** U1 — the streaming pipeline emits ordered progress and a locked ledger. */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedDatabase } from "../db/seed-data";
-import { sqlite } from "../db/client";
+import { describe, expect, it } from "vitest";
 import { runAgentPipeline } from "../server/agent-pipeline";
 import { workspaceInputs } from "../server/store";
 import { verdictHash } from "../lib/hash";
 import { audit } from "../engine/index";
 
-function expectedHash(slug: string): string {
-  const { rows, claims } = workspaceInputs(slug);
+async function expectedHash(slug: string): Promise<string> {
+  const { rows, claims } = await workspaceInputs(slug);
   return verdictHash(audit(rows, claims));
 }
-
-beforeAll(() => {
-  seedDatabase();
-});
-
-afterAll(() => {
-  sqlite.close();
-});
 
 describe("the agent pipeline behind the live stream", () => {
   it("reports each step and finishes with an unchanged finding hash", async () => {
@@ -38,7 +28,7 @@ describe("the agent pipeline behind the live stream", () => {
     expect(steps).toContain("explain");
     expect(steps).toContain("compose");
     expect(details.some((line) => line.includes("in one batch"))).toBe(true);
-    expect(result.findingHash).toBe(expectedHash("clean"));
+    expect(result.findingHash).toBe(await expectedHash("clean"));
     expect(result.callCount).toBeGreaterThan(0);
     expect(result.fallbackReasons).toEqual([]);
   });
@@ -61,7 +51,7 @@ describe("the agent pipeline behind the live stream", () => {
     });
 
     expect(result.type).toBe("done");
-    expect(result.findingHash).toBe(expectedHash("underpowered"));
+    expect(result.findingHash).toBe(await expectedHash("underpowered"));
     expect(result.fallbackReasons.length).toBeGreaterThan(0);
     expect(result.fallbackReasons.every((reason) => reason.includes("HTTP_429"))).toBe(true);
   });

@@ -82,9 +82,9 @@ export function AuthBar({ compact = false }: { compact?: boolean }) {
       <AnimatePresence>
         {open && (
           <motion.div
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -4 }}
+            initial={{ y: -4 }}
+            animate={{ y: 0 }}
+            exit={{ y: -4 }}
             transition={{ duration: 0.14, ease: [0.16, 1, 0.3, 1] }}
             role="menu"
             className="absolute right-0 top-full mt-1.5 w-52 bg-[var(--bg-elevated)] border border-[var(--border-elevated)] rounded-none z-50 divide-y divide-[var(--border-hair)]"

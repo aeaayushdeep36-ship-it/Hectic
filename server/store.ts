@@ -1,27 +1,34 @@
 /**
  * Application service layer. All writes go through here so the state machine,
  * the audit log and the export gate cannot be bypassed by a UI shortcut.
+ *
+ * The persistence layer is a Firestore document store. Two implementations
+ * satisfy the same `Store` contract:
+ *
+ *   - `FirestoreStore` — production. Writes to Firestore through the Admin SDK.
+ *   - `MemoryStore`    — offline. Plain in-process records, no database, no SQL.
+ *
+ * The implementation is chosen exactly once, in `selectStoreKind()` below:
+ *
+ *   - during `next build`        -> memory (a build never writes and never
+ *                                   needs the network)
+ *   - with admin credentials set -> Firestore
+ *   - otherwise                  -> memory (local development, tests, e2e)
+ *
+ * Everything below the `Store` interface is pure and shared by both
+ * implementations, so the two can never drift apart.
  */
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
-import { db, sqlite } from "../db/client";
-import {
-  claimThresholds,
-  claims,
-  evidence,
-  evidenceClaimTags,
-  events,
-  resolutions,
-  runFindings,
-  runs,
-  workspaces,
-} from "../db/schema";
 import type {
   Binding,
   Claim,
+  ClaimTag,
+  EvidencePolarity,
+  EvidenceRow,
   Finding,
-  FindingKind,
   Interval,
+  PopulationSpec,
+  Role,
   Saturation,
 } from "../lib/types";
 import type {
@@ -42,18 +49,26 @@ import {
   isInPopulation,
   verdictHash,
 } from "./engine-services";
-import {
-  channelToSource,
-  evidenceTypeToDb,
-  relationshipToDb,
-  toClaim,
-  toEvidenceRow,
-} from "./mappers";
-import { seedDatabase } from "../db/seed-data";
 import { contentHash } from "../lib/hash";
+import { FIELD_LIMITS } from "../lib/schemas";
 import { guard } from "../lib/guard";
 import { checkFalsifier } from "../lib/falsifier";
 import { parseRoster } from "../lib/csv";
+import {
+  channelToSource,
+  evidenceTypeToDb,
+  isoDate,
+  type StoredClaim,
+  type StoredEvent,
+  type StoredEvidence,
+  type StoredFinding,
+  type StoredResolution,
+  type StoredRun,
+  type StoredTag,
+  type StoredThreshold,
+  type StoredWorkspace,
+} from "./mappers";
+import { isFirestoreConfigured } from "./firestore-config";
 
 export class UnresolvedFindingsError extends Error {
   constructor(readonly unresolved: string[]) {
@@ -61,123 +76,31 @@ export class UnresolvedFindingsError extends Error {
   }
 }
 
-function loadWorkspace(slug: string) {
-  return db.select().from(workspaces).where(eq(workspaces.slug, slug)).get();
+/**
+ * C13: the caps on a claim's declared scope. The same numbers are enforced
+ * by `createClaimInputSchema` and by `firestore.rules`, so a claim cannot be
+ * wider in one store than in another.
+ */
+export const MAX_POPULATION_SEGMENTS = FIELD_LIMITS.populationSegments;
+export const MAX_POPULATION_ROLES = FIELD_LIMITS.populationRoles;
+
+/** Raised when the store cannot be reached or is not configured. */
+export class StoreUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StoreUnavailableError";
+  }
 }
 
-function loadEvidence(workspaceId: string) {
-  const rows = db
-    .select()
-    .from(evidence)
-    .where(eq(evidence.workspaceId, workspaceId))
-    .all();
-  return { rows, domain: rows.map(toEvidenceRow) };
-}
-
-function loadClaims(workspaceId: string): Claim[] {
-  return db
-    .select()
-    .from(claims)
-    .where(eq(claims.workspaceId, workspaceId))
-    .orderBy(claims.ordinal)
-    .all()
-    .map(toClaim);
-}
-
-function workspaceStatsFor(workspaceId: string) {
-  const claimCount = db
-    .select({ id: claims.id })
-    .from(claims)
-    .where(eq(claims.workspaceId, workspaceId))
-    .all().length;
-  const evidenceRows = db
-    .select({ id: evidence.id, orgRef: evidence.orgRef })
-    .from(evidence)
-    .where(eq(evidence.workspaceId, workspaceId))
-    .all();
-  const runCount = db
-    .select({ id: runs.id })
-    .from(runs)
-    .where(eq(runs.workspaceId, workspaceId))
-    .all().length;
-  return {
-    claimCount,
-    evidenceCount: evidenceRows.length,
-    orgCount: new Set(evidenceRows.map((row) => row.orgRef)).size,
-    runCount,
-  };
-}
-
-export function listWorkspaces(): WorkspaceView[] {
-  let all = db.select().from(workspaces).all();
-  // A fresh clone has no rows. Seed the four synthetic demos on first use so
-  // `npm run dev` alone still shows the product.
-  if (all.length === 0) {
-    sqlite.transaction(() => {
-      if (db.select({ id: workspaces.id }).from(workspaces).all().length === 0) {
-        seedDatabase();
-      }
-    })();
-    all = db.select().from(workspaces).all();
+/**
+ * Raised when the export boundary refuses a run whose evidence changed
+ * (C3) or whose verdict was contradicted by a diverging recompute (C17).
+ */
+export class StaleExportError extends Error {
+  constructor(readonly reason: "STALE_INPUT" | "DIVERGED_RECOMPUTE") {
+    super(reason);
+    this.name = "StaleExportError";
   }
-
-  const claimCounts = new Map<string, number>();
-  for (const row of db.select({ workspaceId: claims.workspaceId }).from(claims).all()) {
-    claimCounts.set(row.workspaceId, (claimCounts.get(row.workspaceId) ?? 0) + 1);
-  }
-
-  const evidenceCounts = new Map<string, number>();
-  const orgsByWorkspace = new Map<string, Set<string>>();
-  for (const row of db
-    .select({ workspaceId: evidence.workspaceId, orgRef: evidence.orgRef })
-    .from(evidence)
-    .all()) {
-    evidenceCounts.set(row.workspaceId, (evidenceCounts.get(row.workspaceId) ?? 0) + 1);
-    let orgs = orgsByWorkspace.get(row.workspaceId);
-    if (!orgs) {
-      orgs = new Set<string>();
-      orgsByWorkspace.set(row.workspaceId, orgs);
-    }
-    orgs.add(row.orgRef);
-  }
-
-  const runCounts = new Map<string, number>();
-  for (const row of db.select({ workspaceId: runs.workspaceId }).from(runs).all()) {
-    runCounts.set(row.workspaceId, (runCounts.get(row.workspaceId) ?? 0) + 1);
-  }
-
-  return all.map((workspace) => ({
-    id: workspace.id,
-    slug: workspace.slug,
-    name: workspace.name,
-    contextNote: workspace.contextNote,
-    isDemo: workspace.isDemo,
-    claimCount: claimCounts.get(workspace.id) ?? 0,
-    evidenceCount: evidenceCounts.get(workspace.id) ?? 0,
-    orgCount: orgsByWorkspace.get(workspace.id)?.size ?? 0,
-    runCount: runCounts.get(workspace.id) ?? 0,
-  }));
-}
-
-export function getWorkspace(slug: string): WorkspaceView | null {
-  let workspace = loadWorkspace(slug);
-  if (!workspace && db.select({ id: workspaces.id }).from(workspaces).all().length === 0) {
-    sqlite.transaction(() => {
-      if (db.select({ id: workspaces.id }).from(workspaces).all().length === 0) {
-        seedDatabase();
-      }
-    })();
-    workspace = loadWorkspace(slug);
-  }
-  if (!workspace) return null;
-  return {
-    id: workspace.id,
-    slug: workspace.slug,
-    name: workspace.name,
-    contextNote: workspace.contextNote,
-    isDemo: workspace.isDemo,
-    ...workspaceStatsFor(workspace.id),
-  };
 }
 
 export interface ImportEvidenceResult {
@@ -189,38 +112,313 @@ export interface ImportEvidenceResult {
   readonly batchId: string;
 }
 
-/**
- * Roster ingestion. Rows are validated individually, redacted before storage,
- * and given a content-derived identity so importing the same file twice is a
- * no-op rather than a doubled sample — the unit of evidence is the interview,
- * not the upload.
- */
-export function importEvidence(slug: string, csv: string): ImportEvidenceResult {
-  // One transaction: a failure midway rolls the whole import back instead of
-  // leaving a half-imported roster (and it is far faster than per-row commits).
-  return sqlite.transaction(() => importEvidenceInner(slug, csv))();
+export interface CreateClaimInput {
+  readonly rawText: string;
+  readonly population: string;
+  readonly predicate: string;
+  readonly kind: string;
+  readonly claimType: string;
+  readonly claimedLevel: number;
+  readonly observed: { readonly k: number; readonly n: number } | null;
+  readonly precisionTolerance: number | null;
+  readonly ambiguityFlags?: readonly string[];
+  /**
+   * C13: the segments this claim is about. Empty means unrestricted, which is
+   * what a founder who states a population in prose gets until the scope is
+   * expressed structurally.
+   */
+  readonly populationSegments?: readonly string[];
+  /** C13: the roles this claim is about. Empty means unrestricted. */
+  readonly populationRoles?: readonly Role[];
+  /**
+   * C26: the founder's judgement about each interview, keyed by the roster
+   * row id the founder saw. The store maps those to the stored evidence ids.
+   */
+  readonly evidenceTags?: readonly {
+    readonly evidenceId: string;
+    readonly bearsOn: boolean;
+    readonly polarity: EvidencePolarity;
+  }[];
 }
 
-function importEvidenceInner(slug: string, csv: string): ImportEvidenceResult {
-  const workspace = loadWorkspace(slug);
-  if (!workspace) throw new Error(`Unknown workspace: ${slug}`);
-  if (Buffer.byteLength(csv, "utf8") > 2_000_000) {
-    throw new Error("CSV_TOO_LARGE");
+export interface ExportGateResult {
+  readonly ok: boolean;
+  readonly unresolved: string[];
+  readonly empty: boolean;
+}
+
+/**
+ * The full state of the export boundary.
+ *
+ * `ExportGateResult` is the decision the stores make: the findings are
+ * resolved and there is at least one of them. This adds the two checks only
+ * the server can make — the rows behind the run still hash to the digest the
+ * run recorded (C3), and the verdict was not contradicted by a diverging
+ * recompute (C17).
+ */
+export interface ExportGateState extends ExportGateResult {
+  /** C3: the rows behind the run no longer hash to the recorded inputHash. */
+  readonly stale: boolean;
+  /** C17: a recompute of this run diverged, so the verdict is not stable. */
+  readonly diverged: boolean;
+}
+
+export interface WorkspaceInputs {
+  readonly workspace: StoredWorkspace;
+  readonly rows: readonly EvidenceRow[];
+  readonly claims: readonly Claim[];
+  /**
+   * C26: the founder's per-claim judgements, as stored. The engine reads
+   * these, so they travel beside the rows rather than inside them.
+   */
+  readonly claimTags?: ReadonlyMap<string, readonly StoredTag[]>;
+}
+
+/** C26: the founder's override of one stored judgement. */
+export interface EvidenceTagOverride {
+  readonly bearsOn: boolean;
+  readonly polarity: EvidencePolarity;
+}
+
+export interface ModelCallInput {
+  readonly agent: string;
+  readonly promptVersion: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly inputHash: string;
+  readonly promptTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly latencyMs: number | null;
+  readonly ok: boolean;
+  readonly errorCode: string | null;
+}
+
+/** The agent pipeline's ledger write: provider calls plus its audit event. */
+export interface PipelineLedgerInput {
+  readonly runId: string;
+  readonly workspaceId: string;
+  readonly calls: readonly ModelCallInput[];
+  readonly eventType: string;
+  readonly payload: unknown;
+  readonly createdAt: number;
+}
+
+export interface Store {
+  listWorkspaces(): Promise<WorkspaceView[]>;
+  getWorkspace(slug: string): Promise<WorkspaceView | null>;
+  importEvidence(slug: string, csv: string): Promise<ImportEvidenceResult>;
+  listRuns(slug: string): Promise<RunView[]>;
+  listRunIds(slug: string): Promise<string[]>;
+  getRun(runId: string): Promise<RunView | null>;
+  workspaceInputs(slug: string): Promise<WorkspaceInputs>;
+  createRun(
+    slug: string,
+    providerId?: string,
+    modelId?: string,
+    supersedesRunId?: string | null,
+  ): Promise<RunView>;
+  addResolution(
+    runId: string,
+    claimId: string,
+    action: "downgrade" | "fund_gap" | "accept_limitation",
+    targetLevel: number | null,
+    falsifier: string,
+    note: string | null,
+  ): Promise<RunView>;
+  exportGate(runId: string): Promise<ExportGateResult>;
+  markExported(runId: string): Promise<RunView>;
+  recompute(
+    runId: string,
+    providerId: string,
+    modelId: string,
+  ): Promise<{ run: RunView; identical: boolean }>;
+  /**
+   * C26: the founder's judgement about each (evidence, claim) pair. Optional
+   * so a store that predates the field still satisfies the contract; the
+   * engine simply sees no tags and keeps its documented default.
+   */
+  claimTags?(slug: string): Promise<ReadonlyMap<string, readonly StoredTag[]>>;
+  /**
+   * C26: the only write path allowed to change a stored judgement. Optional
+   * for the same reason; the module-level wrapper reports its absence.
+   */
+  setEvidenceTag?(
+    slug: string,
+    evidenceId: string,
+    claimId: string,
+    override: EvidenceTagOverride,
+  ): Promise<void>;
+  auditEvents(slug: string): Promise<AuditEventView[]>;
+  thresholdDefinitions(claimId: string): Promise<ThresholdView[]>;
+  listClaims(slug: string): Promise<ClaimView[]>;
+  createClaim(slug: string, input: CreateClaimInput): Promise<ClaimView>;
+  workspaceMatrix(slug: string): Promise<MatrixView>;
+  confirmClaim(claimId: string): Promise<void>;
+  recordPipelineLedger(input: PipelineLedgerInput): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Store selection — one switch, one place
+// ---------------------------------------------------------------------------
+
+export type StoreKind = "firestore" | "memory";
+
+let injectedStore: Store | null = null;
+
+/**
+ * Next.js compiles the route handlers and the React server components into
+ * separate module graphs, so a module-level variable is not shared between
+ * them. The offline store lives on `globalThis` instead: one process, one
+ * store, whichever bundle asks for it.
+ */
+const globalForStore = globalThis as unknown as { hecticDefaultStore?: Promise<Store> };
+
+/** Test seam: install a store directly, or pass `null` to restore the default. */
+export function setStore(store: Store | null): void {
+  injectedStore = store;
+  if (store === null) delete globalForStore.hecticDefaultStore;
+}
+
+/**
+ * The single documented switch. `next build` never touches the network, so it
+ * always uses the offline store; a deployment with admin credentials uses
+ * Firestore; everything else (local dev, tests, e2e) uses the offline store.
+ */
+export function selectStoreKind(): StoreKind {
+  if (isBuildPhase()) return "memory";
+  if (isFirestoreConfigured()) return "firestore";
+  return "memory";
+}
+
+/** `next build` sets NEXT_PHASE; a build must never write to Firestore. */
+export function isBuildPhase(): boolean {
+  return process.env.NEXT_PHASE === "phase-production-build";
+}
+
+async function createStore(): Promise<Store> {
+  const kind = selectStoreKind();
+  if (kind === "firestore") {
+    const { FirestoreStore } = await import("./firestore-store");
+    return new FirestoreStore();
+  }
+  if (process.env.NODE_ENV === "production" && !isBuildPhase()) {
+    console.warn(
+      "[hectic] No Firestore admin credentials found (FIREBASE_PROJECT_ID, " +
+        "FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY). Falling back to the " +
+        "in-memory store: nothing is persisted and every workspace is a demo.",
+    );
+  }
+  const { MemoryStore } = await import("./memory-store");
+  return new MemoryStore();
+}
+
+export function getStore(): Promise<Store> {
+  if (injectedStore) return Promise.resolve(injectedStore);
+  globalForStore.hecticDefaultStore ??= createStore();
+  return globalForStore.hecticDefaultStore;
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers shared by every implementation
+// ---------------------------------------------------------------------------
+
+/**
+ * C26: the polarity vocabulary the domain permits. A stored tag may hold a
+ * value the type does not name (the schema allowed `ambiguous` before the
+ * domain type did); such a value is neither support nor contradiction, so it
+ * is read as `ambiguous` rather than silently counted as support.
+ */
+const POLARITIES: readonly EvidencePolarity[] = ["supports", "contradicts", "ambiguous"];
+
+export { POLARITIES };
+
+export function toEvidencePolarity(value: string | null | undefined): EvidencePolarity {
+  if (value === "supports" || value === "contradicts" || value === "ambiguous") {
+    return value;
+  }
+  return "ambiguous";
+}
+
+/** C26: one stored judgement, as the engine reads it. */
+export function toClaimTag(tag: StoredTag): ClaimTag {
+  return {
+    evidenceId: tag.evidenceId,
+    claimId: tag.claimId,
+    bearsOn: tag.bearsOn,
+    polarity: toEvidencePolarity(tag.polarity),
+  };
+}
+
+/**
+ * C26: the founder's judgements, indexed the way the engine reads them:
+ * claim id -> (evidence id -> judgement). Polarity is a property of the
+ * (evidence, claim) pair, so it cannot live on the row.
+ */
+export function toClaimTagIndex(
+  tags: ReadonlyMap<string, readonly StoredTag[]> | undefined,
+): Map<string, Map<string, ClaimTag>> {
+  const index = new Map<string, Map<string, ClaimTag>>();
+  if (!tags) return index;
+  for (const [claimId, list] of tags) {
+    const perClaim = new Map<string, ClaimTag>();
+    for (const tag of list) perClaim.set(tag.evidenceId, toClaimTag(tag));
+    index.set(claimId, perClaim);
+  }
+  return index;
+}
+
+/**
+ * C26: the only write path allowed to change a stored judgement. The
+ * founder's override is the honest source of polarity: the agent pipeline
+ * runs after the verdict and may never change it.
+ */
+export function applyTagOverride(
+  tag: StoredTag,
+  override: EvidenceTagOverride,
+): StoredTag {
+  return {
+    ...tag,
+    bearsOn: override.bearsOn,
+    polarity: override.polarity,
+    producer: "human",
+    overriddenByUser: true,
+  };
+}
+
+export function computeFindings(
+  domain: readonly EvidenceRow[],
+  claimRows: readonly Claim[],
+  claimTags?: ReadonlyMap<string, readonly StoredTag[]>,
+): {
+  readonly findings: Finding[];
+  readonly coverageByClaim: Map<string, ReturnType<typeof buildCoverage>>;
+} {
+  const findings: Finding[] = [];
+  const coverageByClaim = new Map<string, ReturnType<typeof buildCoverage>>();
+  const tags = toClaimTagIndex(claimTags);
+
+  for (const claim of claimRows) {
+    // The engine decides a level. The store merely persists its output.
+    const coverage = buildCoverage(domain, claim, { claimTags: tags });
+    coverageByClaim.set(claim.id, coverage);
+    findings.push(buildFinding(claim, coverage));
   }
 
-  const { rows, errors } = parseRoster(csv);
-  if (rows.length > 500) throw new Error("CSV_TOO_MANY_ROWS");
+  return { findings, coverageByClaim };
+}
 
-  const claimsForTags = loadClaims(workspace.id);
-  const batchId = contentHash([slug, rows.map((row) => [row.id, row.orgId])]);
-  const now = Date.now();
-  let imported = 0;
-  let duplicates = 0;
-  let redacted = 0;
-  let injections = 0;
-  const rejected = [...errors];
+/**
+ * The run's input hash. The serialisation is byte-compatible with the
+ * pre-migration database, so existing runs still verify.
+ */
+export function computeInputHash(
+  claimRows: readonly Claim[],
+  domain: readonly EvidenceRow[],
+): string {
+  return verdictHash({ claims: claimRows, evidence: domain });
+}
 
-function isValidDateInput(raw: string): boolean {
+export function isValidDateInput(raw: string): boolean {
   if (!Number.isFinite(Date.parse(raw))) return false;
   const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!isoMatch) return true;
@@ -235,620 +433,56 @@ function isValidDateInput(raw: string): boolean {
   );
 }
 
-  for (const [index, row] of rows.entries()) {
-    if (!isValidDateInput(row.date)) {
-      rejected.push({ line: index + 2, message: "Invalid date" });
-      continue;
-    }
-
-    const guarded = guard(row.notes);
-    if (guarded.flags.length > 0) redacted += 1;
-    if (guarded.injected) {
-      injections += 1;
-      db.insert(events)
-        .values({
-          id: nanoid(),
-          workspaceId: workspace.id,
-          type: "guard.injection_flagged",
-          payloadJson: JSON.stringify({ line: index + 2, flags: guarded.flags }),
-          createdAt: now,
-        })
-        .run();
-    }
-
-    // Deliberately do not persist notesRaw: the original text may contain PII.
-    const id = contentHash([workspace.id, row]);
-    const inserted = db
-      .insert(evidence)
-      .values({
-        id,
-        workspaceId: workspace.id,
-        // Aliases are founder-supplied and may contain a real name. Redact at
-        // the boundary too, even though they are never sent to a provider.
-        alias: guard(row.alias).redacted,
-        interviewedAt: Date.parse(row.date),
-        role: row.role,
-        orgRef: row.orgId,
-        segment: row.segment,
-        sourceChannel: channelToSource(row.channel),
-        relationship: relationshipToDb(row.relationship),
-        evidenceType: evidenceTypeToDb(row.evidenceType),
-        durationMin: row.durationMin,
-        notesRaw: null,
-        notesRedacted: guarded.redacted,
-        importBatch: batchId,
-        createdAt: now,
-      })
-      .onConflictDoNothing()
-      .run();
-
-    if (inserted.changes === 0) {
-      duplicates += 1;
-      continue;
-    }
-    imported += 1;
-
-    for (const claim of claimsForTags) {
-      db.insert(evidenceClaimTags)
-        .values({
-          id: contentHash([id, claim.id]),
-          evidenceId: id,
-          claimId: claim.id,
-          bearsOn: true,
-          polarity: "supports",
-          inPopulation: isInPopulation(row, claim),
-          populationMatchProducer: "rule",
-          producer: "human",
-          createdAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
-    }
-  }
-
-  db.insert(events)
-    .values({
-      id: nanoid(),
-      workspaceId: workspace.id,
-      type: "roster.imported",
-      payloadJson: JSON.stringify({
-        batchId,
-        imported,
-        duplicates,
-        rejected: rejected.length,
-        redacted,
-        injections,
-      }),
-      createdAt: now,
-    })
-    .run();
-
-  return { imported, duplicates, redacted, injections, errors: rejected, batchId };
-}
-
-export function listRuns(slug: string): RunView[] {
-  const workspace = loadWorkspace(slug);
-  if (!workspace) return [];
-  const rows = db
-    .select()
-    .from(runs)
-    .where(eq(runs.workspaceId, workspace.id))
-    .orderBy(desc(runs.startedAt))
-    .limit(20)
-    .all();
-  return rows.map((run) => hydrateRun(run));
-}
-
-function hydrateRun(run: typeof runs.$inferSelect): RunView {
-  const findingRows = db
-    .select()
-    .from(runFindings)
-    .where(eq(runFindings.runId, run.id))
-    .all();
-  const resolutionRows = db
-    .select()
-    .from(resolutions)
-    .where(eq(resolutions.runId, run.id))
-    .all();
-
-  const claimRows = db
-    .select()
-    .from(claims)
-    .where(
-      findingRows.length > 0
-        ? inArray(
-            claims.id,
-            findingRows.map((finding) => finding.claimId),
-          )
-        : sql`1 = 0`,
-    )
-    .all();
-  const claimById = new Map(claimRows.map((row) => [row.id, row]));
-  const tagRows = findingRows.length
-    ? db
-        .select({
-          evidenceId: evidenceClaimTags.evidenceId,
-          claimId: evidenceClaimTags.claimId,
-          alias: evidence.alias,
-          bearsOn: evidenceClaimTags.bearsOn,
-          polarity: evidenceClaimTags.polarity,
-          overriddenByUser: evidenceClaimTags.overriddenByUser,
-          producer: evidenceClaimTags.producer,
-        })
-        .from(evidenceClaimTags)
-        .innerJoin(evidence, eq(evidence.id, evidenceClaimTags.evidenceId))
-        .where(
-          inArray(
-            evidenceClaimTags.claimId,
-            findingRows.map((finding) => finding.claimId),
-          ),
-        )
-        .all()
-    : [];
-
-  const claimIds = findingRows.map((finding) => finding.claimId);
-  const thresholdRows =
-    claimIds.length > 0
-      ? db
-          .select()
-          .from(claimThresholds)
-          .where(inArray(claimThresholds.claimId, claimIds))
-          .all()
-      : [];
-  const thresholdsByClaim = new Map<string, ThresholdView[]>();
-  for (const row of thresholdRows) {
-    const list = thresholdsByClaim.get(row.claimId) ?? [];
-    list.push({
-      id: row.id,
-      code: row.code,
-      kind: row.kind,
-      value: row.overridden && row.overrideValue !== null ? row.overrideValue : row.requiredValue,
-      rationale: row.rationale,
-      source: row.sourceRef,
-      scope: row.scope,
-      overridden: row.overridden,
-    });
-    thresholdsByClaim.set(row.claimId, list);
-  }
-
-  const findings: FindingView[] = findingRows.map((row) => {
-    const claim = claimById.get(row.claimId);
-    const resolution = resolutionRows.find((item) => item.claimId === row.claimId);
-    return {
-      claimId: row.claimId,
-      claimText: claim?.rawText ?? row.claimId,
-      claimType: (claim?.claimType ?? "theme") as FindingView["claimType"],
-      claimed: (claim?.claimedLevel ?? row.level) as FindingView["claimed"],
-      level: row.level as FindingView["level"],
-      support: row.support,
-      breadth: row.breadth,
-      saturation: row.saturation as Saturation,
-      interval: row.intervalJson
-        ? (JSON.parse(row.intervalJson) as Interval)
-        : null,
-      finding: row.finding as FindingKind,
-      binding: row.bindingCode as Binding,
-      explanation: row.explanation ?? "",
-      coverage: JSON.parse(row.coverageJson),
-      diagnostics: JSON.parse(row.diagnosticsJson),
-      resolution: resolution
-        ? {
-            action: resolution.action,
-            targetLevel: resolution.targetLevel,
-            falsifier: resolution.falsifier,
-            note: resolution.note,
-            resolvedAt: resolution.resolvedAt,
-          }
-        : null,
-      thresholds: thresholdsByClaim.get(row.claimId) ?? [],
-      trace: {
-        population: claim?.population ?? "UNSPECIFIED",
-        predicate: claim?.predicate ?? row.claimId,
-        tags: tagRows
-          .filter((tag) => tag.claimId === row.claimId)
-          .map((tag) => ({
-            evidenceId: tag.evidenceId,
-            alias: tag.alias,
-            bearsOn: tag.bearsOn,
-            polarity: tag.polarity,
-            overriddenByUser: tag.overriddenByUser,
-            producer: tag.producer,
-          })),
-        binding: row.bindingCode as Binding,
-        diagnostics: JSON.parse(row.diagnosticsJson),
-      },
-    };
-  });
-
-  const workspaceSlug =
-    db
-      .select({ slug: workspaces.slug })
-      .from(workspaces)
-      .where(eq(workspaces.id, run.workspaceId))
-      .get()?.slug ?? "";
-
+/**
+ * C13: the scope a claim declares, as the engine reads it. An absent scope
+ * means unrestricted — the engine's documented semantics, unchanged — but a
+ * declared scope now reaches the engine instead of being dropped.
+ */
+export function populationSpecFrom(
+  input: CreateClaimInput,
+): PopulationSpec {
+  const segments = (input.populationSegments ?? []).map((segment) => segment.trim());
+  const roles = input.populationRoles ?? [];
   return {
-    id: run.id,
-    workspaceSlug,
-    status: run.status,
-    providerId: run.providerId ?? "mock",
-    modelId: run.modelId ?? "mock-v1",
-    inputHash: run.inputHash,
-    findingHash: run.findingHash ?? "",
-    startedAt: run.startedAt,
-    finishedAt: run.finishedAt,
-    costEur: run.costEur,
-    callCount: run.callCount,
-    findings,
+    segments: segments.filter((segment) => segment.length > 0),
+    roles: [...roles],
   };
-}
-
-export function getRun(runId: string): RunView | null {
-  const run = db.select().from(runs).where(eq(runs.id, runId)).get();
-  return run ? hydrateRun(run) : null;
-}
-
-/** The confirmed inputs an agent pipeline may read. Never includes raw notes. */
-export function workspaceInputs(slug: string) {
-  const workspace = loadWorkspace(slug);
-  if (!workspace) throw new Error(`Unknown workspace: ${slug}`);
-  return {
-    workspace,
-    rows: loadEvidence(workspace.id).domain,
-    claims: loadClaims(workspace.id).filter((claim) => claim.confirmed),
-  };
-}
-
-function compute(workspaceId: string) {
-  const domain = loadEvidence(workspaceId).domain;
-  const claimRows = loadClaims(workspaceId).filter((claim) => claim.confirmed);
-  const findings: Finding[] = [];
-  const coverageByClaim = new Map<string, ReturnType<typeof buildCoverage>>();
-
-  for (const claim of claimRows) {
-    const coverage = buildCoverage(domain, claim);
-    coverageByClaim.set(claim.id, coverage);
-    // Only the engine decides a level. The store merely persists its output.
-    findings.push(buildFinding(claim, coverage));
-  }
-
-  return { findings, coverageByClaim, claimRows, domain };
-}
-
-export function createRun(
-  slug: string,
-  providerId = "mock",
-  modelId = "mock-v1",
-): RunView {
-  return sqlite.transaction(() => {
-    const workspace = loadWorkspace(slug);
-    if (!workspace) throw new Error(`Unknown workspace: ${slug}`);
-
-    const { findings, coverageByClaim, claimRows, domain } = compute(workspace.id);
-    const inputHash = verdictHash({ claims: claimRows, evidence: domain });
-    const findingHash = verdictHash(findings);
-    const unresolved = findings.filter((finding) => finding.kind !== "SUPPORTED");
-
-    const runId = nanoid();
-    const startedAt = Date.now();
-    db.insert(runs)
-      .values({
-        id: runId,
-        workspaceId: workspace.id,
-        status: unresolved.length > 0 ? "BLOCKED" : "RESOLVED",
-        engineVersion: ENGINE_VERSION,
-        thresholdVersion: THRESHOLD_VERSION,
-        inputHash,
-        findingHash,
-        providerId,
-        modelId,
-        startedAt,
-        finishedAt: startedAt,
-        costEur: 0,
-        callCount: 0,
-      })
-      .run();
-
-    for (const finding of findings) {
-      const claim = claimRows.find((item) => item.id === finding.claimId);
-      if (!claim) continue;
-      const coverage = coverageByClaim.get(claim.id);
-      db.insert(runFindings)
-        .values({
-          id: nanoid(),
-          runId,
-          claimId: claim.id,
-          level: finding.verdict.level,
-          support: finding.verdict.support,
-          breadth: finding.verdict.breadth,
-          saturation: finding.verdict.saturation,
-          intervalJson: finding.verdict.interval
-            ? JSON.stringify(finding.verdict.interval)
-            : null,
-          finding: finding.kind,
-          bindingCode: finding.verdict.binding,
-          coverageJson: JSON.stringify(coverage ?? {}),
-          diagnosticsJson: JSON.stringify(coverage?.diagnostics ?? {}),
-          explanation: explain(claim, finding),
-        })
-        .run();
-    }
-
-    db.insert(events)
-      .values({
-        id: nanoid(),
-        workspaceId: workspace.id,
-        runId,
-        type: "run.analysed",
-        payloadJson: JSON.stringify({
-          providerId,
-          modelId,
-          findingHash,
-          unresolved: unresolved.length,
-        }),
-        createdAt: startedAt,
-      })
-      .run();
-
-    return hydrateRun(db.select().from(runs).where(eq(runs.id, runId)).get()!);
-  })();
-}
-
-export function addResolution(
-  runId: string,
-  claimId: string,
-  action: "downgrade" | "fund_gap" | "accept_limitation",
-  targetLevel: number | null,
-  falsifier: string,
-  note: string | null,
-): RunView {
-  const trimmed = falsifier.trim();
-  if (trimmed.length < 40) {
-    throw new Error("A falsifier must be at least 40 characters.");
-  }
-  const validated = checkFalsifier(trimmed);
-  if (!validated.ok) {
-    throw new Error(validated.reason ?? "FALSIFIER_NOT_OBSERVABLE");
-  }
-  if (targetLevel !== null && (!Number.isInteger(targetLevel) || targetLevel < 1 || targetLevel > 6)) {
-    throw new Error("INVALID_TARGET_LEVEL");
-  }
-
-  return sqlite.transaction(() => {
-    const run = db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!run) throw new Error(`Unknown run: ${runId}`);
-
-    // The claim must be one of this run's findings, and be resolved only once.
-    const finding = db
-      .select({ id: runFindings.id })
-      .from(runFindings)
-      .where(and(eq(runFindings.runId, runId), eq(runFindings.claimId, claimId)))
-      .get();
-    if (!finding) throw new Error("UNKNOWN_FINDING");
-    const existing = db
-      .select({ id: resolutions.id })
-      .from(resolutions)
-      .where(and(eq(resolutions.runId, runId), eq(resolutions.claimId, claimId)))
-      .get();
-    if (existing) throw new Error("ALREADY_RESOLVED");
-
-    const now = Date.now();
-    db.insert(resolutions)
-      .values({
-        id: nanoid(),
-        runId,
-        claimId,
-        action,
-        targetLevel,
-        falsifier: trimmed,
-        note,
-        resolvedAt: now,
-      })
-      .run();
-
-    const remaining = unresolvedClaimIds(runId);
-    db.update(runs)
-      .set({
-        status: remaining.length === 0 ? "RESOLVED" : "BLOCKED",
-      })
-      .where(eq(runs.id, runId))
-      .run();
-
-    db.insert(events)
-      .values({
-        id: nanoid(),
-        workspaceId: run.workspaceId,
-        runId,
-        type: "checkpoint.resolved",
-        payloadJson: JSON.stringify({ claimId, action, remaining: remaining.length }),
-        createdAt: now,
-      })
-      .run();
-
-    return getRun(runId)!;
-  })();
-}
-
-function unresolvedClaimIds(runId: string): string[] {
-  const rows = db
-    .select({ claimId: runFindings.claimId })
-    .from(runFindings)
-    .leftJoin(
-      resolutions,
-      and(
-        eq(resolutions.runId, runFindings.runId),
-        eq(resolutions.claimId, runFindings.claimId),
-      ),
-    )
-    .where(
-      and(eq(runFindings.runId, runId), sql`${runFindings.finding} <> 'SUPPORTED'`, isNull(resolutions.id)),
-    )
-    .all();
-  return rows.map((row) => row.claimId);
-}
-
-export function exportGate(runId: string): { ok: boolean; unresolved: string[]; empty: boolean } {
-  const unresolved = unresolvedClaimIds(runId);
-  // A run with no findings certifies nothing, so it must never export as
-  // "verified".
-  const findingCount = db
-    .select({ id: runFindings.id })
-    .from(runFindings)
-    .where(eq(runFindings.runId, runId))
-    .all().length;
-  return {
-    ok: unresolved.length === 0 && findingCount > 0,
-    unresolved,
-    empty: findingCount === 0,
-  };
-}
-
-export function markExported(runId: string): RunView {
-  return sqlite.transaction(() => {
-    const run = db.select().from(runs).where(eq(runs.id, runId)).get();
-    if (!run) {
-      throw new Error("UNKNOWN_RUN");
-    }
-    const gate = exportGate(runId);
-    if (!gate.ok) throw new UnresolvedFindingsError(gate.unresolved);
-
-    db.update(runs).set({ status: "EXPORTED" }).where(eq(runs.id, runId)).run();
-    db.insert(events)
-      .values({
-        id: nanoid(),
-        workspaceId: run.workspaceId,
-        runId,
-        type: "export.created",
-        payloadJson: JSON.stringify({ findingHash: run.findingHash }),
-        createdAt: Date.now(),
-      })
-      .run();
-    return getRun(runId)!;
-  })();
 }
 
 /**
- * Re-runs the arithmetic with a different provider and proves the finding hash
- * is byte-identical. Only prose can change; numbers cannot.
+ * C26: the founder's judgements, keyed by the roster row id they were made
+ * against, mapped onto the ids the rows are stored under. The ids are
+ * content-derived, so the client cannot know them before the import; the
+ * import plan is where the two meet.
  */
-export function recompute(
-  runId: string,
-  providerId: string,
-  modelId: string,
-): { run: RunView; identical: boolean } {
-  const original = db.select().from(runs).where(eq(runs.id, runId)).get();
-  if (!original) throw new Error(`Unknown run: ${runId}`);
-
-  const fresh = createRun(
-    db
-      .select({ slug: workspaces.slug })
-      .from(workspaces)
-      .where(eq(workspaces.id, original.workspaceId))
-      .get()!.slug,
-    providerId,
-    modelId,
-  );
-
-  const identical = fresh.findingHash === original.findingHash;
-  db.insert(events)
-    .values({
-      id: nanoid(),
-      workspaceId: original.workspaceId,
-      runId,
-      type: identical ? "run.recompute_identical" : "run.recompute_diverged",
-      payloadJson: JSON.stringify({
-        from: original.providerId,
-        to: providerId,
-        findingHash: original.findingHash,
-        newFindingHash: fresh.findingHash,
-      }),
-      createdAt: Date.now(),
-    })
-    .run();
-
-  return { run: fresh, identical };
+export function mapRosterTags(
+  planned: readonly PlannedEvidence[],
+  tags: readonly {
+    readonly evidenceId: string;
+    readonly bearsOn: boolean;
+    readonly polarity: EvidencePolarity;
+  }[],
+): {
+  readonly evidenceId: string;
+  readonly bearsOn: boolean;
+  readonly polarity: EvidencePolarity;
+}[] {
+  const byRosterId = new Map<string, string>();
+  for (const row of planned) byRosterId.set(row.row.id, row.id);
+  const mapped: {
+    readonly evidenceId: string;
+    readonly bearsOn: boolean;
+    readonly polarity: EvidencePolarity;
+  }[] = [];
+  for (const tag of tags) {
+    const storedId = byRosterId.get(tag.evidenceId);
+    if (!storedId) continue;
+    mapped.push({ evidenceId: storedId, bearsOn: tag.bearsOn, polarity: tag.polarity });
+  }
+  return mapped;
 }
 
-export function auditEvents(slug: string): AuditEventView[] {
-  const workspace = loadWorkspace(slug);
-  if (!workspace) return [];
-  return db
-    .select()
-    .from(events)
-    .where(eq(events.workspaceId, workspace.id))
-    .orderBy(desc(events.createdAt))
-    .limit(100)
-    .all()
-    .map((event) => ({
-      id: event.id,
-      type: event.type,
-      payload: JSON.parse(event.payloadJson),
-      createdAt: event.createdAt,
-    }));
-}
-
-export function thresholdDefinitions(claimId: string): ThresholdView[] {
-  return db
-    .select()
-    .from(claimThresholds)
-    .where(eq(claimThresholds.claimId, claimId))
-    .all()
-    .map((row) => ({
-      id: row.id,
-      code: row.code,
-      kind: row.kind,
-      value: row.overridden && row.overrideValue !== null ? row.overrideValue : row.requiredValue,
-      rationale: row.rationale,
-      source: row.sourceRef,
-      scope: row.scope,
-      overridden: row.overridden,
-    }));
-}
-
-export function listClaims(slug: string): ClaimView[] {
-  const workspace = loadWorkspace(slug);
-  if (!workspace) return [];
-  return db
-    .select()
-    .from(claims)
-    .where(eq(claims.workspaceId, workspace.id))
-    .orderBy(claims.ordinal)
-    .all()
-    .map((row) => ({
-      id: row.id,
-      ordinal: row.ordinal,
-      rawText: row.rawText,
-      population: row.population,
-      predicate: row.predicate,
-      kind: row.kind,
-      claimType: row.claimType as ClaimView["claimType"],
-      claimedLevel: row.claimedLevel,
-      observed:
-        row.observedK !== null && row.observedN !== null
-          ? { k: row.observedK, n: row.observedN }
-          : null,
-      precisionTolerance: row.precisionTolerance,
-      confirmed: row.confirmedAt !== null,
-      confirmedAt: row.confirmedAt,
-      ambiguousFlags: row.ambiguityFlags
-        ? (JSON.parse(row.ambiguityFlags) as string[])
-        : [],
-    }));
-}
-
-export interface CreateClaimInput {
-  readonly rawText: string;
-  readonly population: string;
-  readonly predicate: string;
-  readonly kind: string;
-  readonly claimType: string;
-  readonly claimedLevel: number;
-  readonly observed: { readonly k: number; readonly n: number } | null;
-  readonly precisionTolerance: number | null;
-  readonly ambiguityFlags?: readonly string[];
-}
-
-export function createClaim(slug: string, input: CreateClaimInput): ClaimView {
+export function validateClaimInput(input: CreateClaimInput): void {
   if (input.rawText.trim().length === 0) {
     throw new Error("A claim with no text cannot be confirmed.");
   }
@@ -873,93 +507,123 @@ export function createClaim(slug: string, input: CreateClaimInput): ClaimView {
   ) {
     throw new Error("Precision tolerance must be a positive number.");
   }
-
-  return sqlite.transaction(() => {
-    const workspace = loadWorkspace(slug);
-    if (!workspace) throw new Error(`Unknown workspace: ${slug}`);
-
-    const existing = db
-      .select({ ordinal: claims.ordinal })
-      .from(claims)
-      .where(eq(claims.workspaceId, workspace.id))
-      .all();
-    const ordinal = existing.length === 0 ? 0 : Math.max(...existing.map((row) => row.ordinal)) + 1;
-    const claimId = nanoid();
-    const now = Date.now();
-
-    db.insert(claims)
-      .values({
-        id: claimId,
-        workspaceId: workspace.id,
-        ordinal,
-        rawText: input.rawText,
-        population: input.population,
-        populationSpec: JSON.stringify({}),
-        predicate: input.predicate,
-        kind: input.kind,
-        claimType: input.claimType,
-        claimedLevel: input.claimedLevel,
-        observedK: input.observed?.k ?? null,
-        observedN: input.observed?.n ?? null,
-        precisionTolerance: input.precisionTolerance,
-        ambiguityFlags: JSON.stringify(input.ambiguityFlags ?? []),
-        confirmedAt: now,
-        createdAt: now,
-      })
-      .run();
-
-    const newClaim = toClaim(
-      db.select().from(claims).where(eq(claims.id, claimId)).get()!,
-    );
-    const { domain: existingEvidence } = loadEvidence(workspace.id);
-    for (const row of existingEvidence) {
-      db.insert(evidenceClaimTags)
-        .values({
-          id: contentHash([row.id, claimId]),
-          evidenceId: row.id,
-          claimId,
-          bearsOn: true,
-          polarity: "supports",
-          inPopulation: isInPopulation(row, newClaim),
-          populationMatchProducer: "rule",
-          producer: "human",
-          createdAt: now,
-        })
-        .onConflictDoNothing()
-        .run();
-    }
-
-    db.insert(events)
-      .values({
-        id: nanoid(),
-        workspaceId: workspace.id,
-        type: "claim.confirmed",
-        payloadJson: JSON.stringify({ claimId, source: "formalisation-ui" }),
-        createdAt: now,
-      })
-      .run();
-
-    return listClaims(slug).find((claim) => claim.id === claimId)!;
-  })();
+  // C13: the scope is a bounded list, not a free-text field. The caps are
+  // the same ones `firestore.rules` and `FIELD_LIMITS` enforce.
+  if ((input.populationSegments?.length ?? 0) > MAX_POPULATION_SEGMENTS) {
+    throw new Error(`A claim may name at most ${MAX_POPULATION_SEGMENTS} segments.`);
+  }
+  if ((input.populationRoles?.length ?? 0) > MAX_POPULATION_ROLES) {
+    throw new Error(`A claim may name at most ${MAX_POPULATION_ROLES} roles.`);
+  }
 }
 
-/** Aggregate "who was in the room" matrix across every interview in a workspace. */
-export function workspaceMatrix(slug: string): MatrixView {
-  const workspace = loadWorkspace(slug);
-  if (!workspace) {
-    return { segments: [], roles: [], cells: {}, totalRows: 0, totalOrgs: 0 };
+export function validateFalsifierInput(falsifier: string): string {
+  const trimmed = falsifier.trim();
+  if (trimmed.length < 40) {
+    throw new Error("A falsifier must be at least 40 characters.");
   }
-  const rows = db
-    .select({
-      segment: evidence.segment,
-      role: evidence.role,
-      orgRef: evidence.orgRef,
-      alias: evidence.alias,
-    })
-    .from(evidence)
-    .where(eq(evidence.workspaceId, workspace.id))
-    .all();
+  const validated = checkFalsifier(trimmed);
+  if (!validated.ok) {
+    throw new Error(validated.reason ?? "FALSIFIER_NOT_OBSERVABLE");
+  }
+  return trimmed;
+}
 
+/** Claim ids whose finding is not SUPPORTED and that have no resolution. */
+export function unresolvedClaimIds(
+  findings: readonly StoredFinding[],
+  resolutions: readonly StoredResolution[],
+): string[] {
+  const resolved = new Set(resolutions.map((resolution) => resolution.claimId));
+  return findings
+    .filter(
+      (finding) =>
+        finding.finding !== "SUPPORTED" && !resolved.has(finding.claimId),
+    )
+    .map((finding) => finding.claimId);
+}
+
+export function exportGateFrom(
+  findings: readonly StoredFinding[],
+  resolutions: readonly StoredResolution[],
+): ExportGateResult {
+  const unresolved = unresolvedClaimIds(findings, resolutions);
+  // A run with no findings certifies nothing, so it must never export as
+  // "verified".
+  return {
+    ok: unresolved.length === 0 && findings.length > 0,
+    unresolved,
+    empty: findings.length === 0,
+  };
+}
+
+export function toWorkspaceView(
+  workspace: StoredWorkspace,
+  stats: {
+    readonly claimCount: number;
+    readonly evidenceCount: number;
+    readonly orgCount: number;
+    readonly runCount: number;
+  },
+): WorkspaceView {
+  return {
+    id: workspace.id,
+    slug: workspace.slug,
+    name: workspace.name,
+    contextNote: workspace.contextNote,
+    isDemo: workspace.isDemo,
+    ...stats,
+  };
+}
+
+export function toClaimView(claim: StoredClaim): ClaimView {
+  return {
+    id: claim.id,
+    ordinal: claim.ordinal,
+    rawText: claim.rawText,
+    population: claim.population,
+    predicate: claim.predicate,
+    kind: claim.kind,
+    claimType: claim.claimType as ClaimView["claimType"],
+    claimedLevel: claim.claimedLevel,
+    observed:
+      claim.observedK !== null && claim.observedN !== null
+        ? { k: claim.observedK, n: claim.observedN }
+        : null,
+    precisionTolerance: claim.precisionTolerance,
+    confirmed: claim.confirmedAt !== null,
+    confirmedAt: claim.confirmedAt,
+    ambiguousFlags: claim.ambiguityFlags,
+  };
+}
+
+export function toThresholdView(threshold: StoredThreshold): ThresholdView {
+  return {
+    id: threshold.id,
+    code: threshold.code,
+    kind: threshold.kind,
+    value:
+      threshold.overridden && threshold.overrideValue !== null
+        ? threshold.overrideValue
+        : threshold.requiredValue,
+    rationale: threshold.rationale,
+    source: threshold.sourceRef,
+    scope: threshold.scope,
+    overridden: threshold.overridden,
+  };
+}
+
+export function toAuditEventView(event: StoredEvent): AuditEventView {
+  return {
+    id: event.id,
+    type: event.type,
+    payload: JSON.parse(event.payloadJson) as unknown,
+    createdAt: event.createdAt,
+  };
+}
+
+/** The "who was in the room" matrix. */
+export function buildMatrixView(rows: readonly StoredEvidence[]): MatrixView {
   const cells: Record<string, { rows: number; orgs: number; aliases: readonly string[] }> = {};
   const segments = new Set<string>();
   const roles = new Set<string>();
@@ -988,27 +652,575 @@ export function workspaceMatrix(slug: string): MatrixView {
 
   return {
     segments: [...segments].sort(),
-    roles: ["economic", "technical", "user", "influencer", "none"].filter((role) => roles.has(role)),
+    roles: ["economic", "technical", "user", "influencer", "none"].filter((role) =>
+      roles.has(role),
+    ),
     cells,
     totalRows: rows.length,
     totalOrgs: new Set(rows.map((row) => row.orgRef)).size,
   };
 }
 
-export function confirmClaim(claimId: string): void {
-  const claim = db.select().from(claims).where(eq(claims.id, claimId)).get();
-  if (!claim) throw new Error(`Unknown claim: ${claimId}`);
-  db.update(claims)
-    .set({ confirmedAt: Date.now() })
-    .where(eq(claims.id, claimId))
-    .run();
-  db.insert(events)
-    .values({
+export interface HydrateRunInput {
+  readonly run: StoredRun;
+  readonly workspaceSlug: string;
+  readonly findings: readonly StoredFinding[];
+  readonly resolutions: readonly StoredResolution[];
+  readonly claims: ReadonlyMap<string, StoredClaim>;
+  readonly thresholds: ReadonlyMap<string, readonly StoredThreshold[]>;
+  readonly tags: ReadonlyMap<string, readonly StoredTag[]>;
+  readonly evidence: ReadonlyMap<string, StoredEvidence>;
+}
+
+/** Turns the stored records of one run into the view the UI and agents read. */
+export function hydrateRun(input: HydrateRunInput): RunView {
+  const { run } = input;
+  const findings: FindingView[] = input.findings.map((row) => {
+    const claim = input.claims.get(row.claimId);
+    const resolution = input.resolutions.find((item) => item.claimId === row.claimId);
+    const tags = input.tags.get(row.claimId) ?? [];
+    return {
+      claimId: row.claimId,
+      claimText: claim?.rawText ?? row.claimId,
+      claimType: (claim?.claimType ?? "theme") as FindingView["claimType"],
+      claimed: (claim?.claimedLevel ?? row.level) as FindingView["claimed"],
+      level: row.level as FindingView["level"],
+      support: row.support,
+      breadth: row.breadth,
+      saturation: row.saturation as Saturation,
+      interval: row.intervalJson
+        ? (JSON.parse(row.intervalJson) as Interval)
+        : null,
+      finding: row.finding as FindingView["finding"],
+      binding: row.bindingCode as Binding,
+      explanation: row.explanation ?? "",
+      coverage: JSON.parse(row.coverageJson),
+      diagnostics: JSON.parse(row.diagnosticsJson),
+      resolution: resolution
+        ? {
+            action: resolution.action,
+            targetLevel: resolution.targetLevel,
+            falsifier: resolution.falsifier,
+            note: resolution.note,
+            resolvedAt: resolution.resolvedAt,
+          }
+        : null,
+      thresholds: (input.thresholds.get(row.claimId) ?? []).map(toThresholdView),
+      trace: {
+        population: claim?.population ?? "UNSPECIFIED",
+        predicate: claim?.predicate ?? row.claimId,
+        tags: tags.map((tag) => {
+          const evidence = input.evidence.get(tag.evidenceId);
+          return {
+            evidenceId: tag.evidenceId,
+            alias: evidence?.alias ?? tag.evidenceId,
+            bearsOn: tag.bearsOn,
+            polarity: tag.polarity,
+            overriddenByUser: tag.overriddenByUser,
+            producer: tag.producer,
+          };
+        }),
+        binding: row.bindingCode as Binding,
+        diagnostics: JSON.parse(row.diagnosticsJson),
+      },
+    };
+  });
+
+  return {
+    id: run.id,
+    workspaceSlug: input.workspaceSlug,
+    status: run.status,
+    providerId: run.providerId ?? "mock",
+    modelId: run.modelId ?? "mock-v1",
+    inputHash: run.inputHash,
+    findingHash: run.findingHash ?? "",
+    startedAt: run.startedAt,
+    finishedAt: run.finishedAt,
+    costEur: run.costEur,
+    callCount: run.callCount,
+    supersedesRunId: run.supersedesRunId ?? null,
+    findings,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Roster import — the storage-agnostic plan
+// ---------------------------------------------------------------------------
+
+export interface PlannedEvidence {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly row: EvidenceRow;
+  readonly alias: string;
+  readonly interviewedAt: number | string;
+  readonly notesRedacted: string;
+  readonly sourceChannel: string;
+  readonly relationship: string;
+  readonly evidenceType: string;
+  readonly durationMin: number | null;
+  readonly importBatch: string;
+  readonly createdAt: number;
+}
+
+export interface PlannedTag {
+  readonly id: string;
+  readonly evidenceId: string;
+  readonly claimId: string;
+  readonly inPopulation: boolean;
+  readonly createdAt: number;
+}
+
+export interface EvidenceImportPlan {
+  readonly batchId: string;
+  readonly planned: readonly PlannedEvidence[];
+  readonly tags: readonly PlannedTag[];
+  readonly injectionEvents: readonly { readonly line: number; readonly flags: readonly string[] }[];
+  readonly duplicates: number;
+  readonly redacted: number;
+  readonly injections: number;
+  readonly errors: readonly { line: number; message: string }[];
+}
+
+/**
+ * Parses, validates and redacts a roster. The plan is storage-agnostic: both
+ * stores write the same rows, with the same content-derived ids, so importing
+ * the same file twice is a no-op rather than a doubled sample.
+ */
+export function planEvidenceImport(
+  workspace: StoredWorkspace,
+  csv: string,
+  claims: readonly Claim[],
+  now: number,
+): EvidenceImportPlan {
+  if (Buffer.byteLength(csv, "utf8") > 2_000_000) {
+    throw new Error("CSV_TOO_LARGE");
+  }
+
+  const { rows, errors } = parseRoster(csv);
+  if (rows.length > 500) throw new Error("CSV_TOO_MANY_ROWS");
+
+  const batchId = contentHash([workspace.slug, rows.map((row) => [row.id, row.orgId])]);
+  const rejected = [...errors];
+  const planned: PlannedEvidence[] = [];
+  const tags: PlannedTag[] = [];
+  const injectionEvents: { line: number; flags: readonly string[] }[] = [];
+  let redacted = 0;
+  let injections = 0;
+
+  for (const [index, row] of rows.entries()) {
+    if (!isValidDateInput(row.date)) {
+      rejected.push({ line: index + 2, message: "Invalid date" });
+      continue;
+    }
+
+    const guarded = guard(row.notes);
+    if (guarded.flags.length > 0) redacted += 1;
+    if (guarded.injected) {
+      injections += 1;
+      injectionEvents.push({ line: index + 2, flags: guarded.flags });
+    }
+
+    // Deliberately do not persist notesRaw: the original text may contain PII.
+    const id = contentHash([workspace.id, row]);
+    planned.push({
+      id,
+      workspaceId: workspace.id,
+      row,
+      alias: guard(row.alias).redacted,
+      interviewedAt: isoDate(row.date),
+      notesRedacted: guarded.redacted,
+      sourceChannel: channelToSource(row.channel),
+      relationship: row.relationship,
+      evidenceType: evidenceTypeToDb(row.evidenceType),
+      durationMin: row.durationMin,
+      importBatch: batchId,
+      createdAt: now,
+    });
+
+    for (const claim of claims) {
+      tags.push({
+        id: contentHash([id, claim.id]),
+        evidenceId: id,
+        claimId: claim.id,
+        inPopulation: isInPopulation(row, claim),
+        createdAt: now,
+      });
+    }
+  }
+
+  return {
+    batchId,
+    planned,
+    tags,
+    injectionEvents,
+    duplicates: 0,
+    redacted,
+    injections,
+    errors: rejected,
+  };
+}
+
+/** A run's findings, as the stored records. */
+export function buildStoredFindings(
+  runId: string,
+  findings: readonly Finding[],
+  coverageByClaim: ReadonlyMap<string, ReturnType<typeof buildCoverage>>,
+  claimRows: readonly Claim[],
+): StoredFinding[] {
+  const stored: StoredFinding[] = [];
+  for (const finding of findings) {
+    const claim = claimRows.find((item) => item.id === finding.claimId);
+    if (!claim) continue;
+    const coverage = coverageByClaim.get(claim.id);
+    stored.push({
       id: nanoid(),
-      workspaceId: claim.workspaceId,
-      type: "claim.confirmed",
-      payloadJson: JSON.stringify({ claimId }),
+      runId,
+      claimId: claim.id,
+      level: finding.verdict.level,
+      support: finding.verdict.support,
+      breadth: finding.verdict.breadth,
+      saturation: finding.verdict.saturation,
+      intervalJson: finding.verdict.interval
+        ? JSON.stringify(finding.verdict.interval)
+        : null,
+      finding: finding.kind,
+      bindingCode: finding.verdict.binding,
+      coverageJson: JSON.stringify(coverage ?? {}),
+      diagnosticsJson: JSON.stringify(coverage?.diagnostics ?? {}),
+      explanation: explain(claim, finding),
+    });
+  }
+  return stored;
+}
+
+export function newStoredRun(input: {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly status: string;
+  readonly inputHash: string;
+  readonly findingHash: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly startedAt: number;
+  readonly findingCount: number;
+  readonly unresolvedCount: number;
+  /** C17: the run this one supersedes, when it was produced by a recompute. */
+  readonly supersedesRunId?: string | null;
+}): StoredRun {
+  return {
+    id: input.id,
+    workspaceId: input.workspaceId,
+    status: input.status,
+    engineVersion: ENGINE_VERSION,
+    thresholdVersion: THRESHOLD_VERSION,
+    inputHash: input.inputHash,
+    findingHash: input.findingHash,
+    providerId: input.providerId,
+    modelId: input.modelId,
+    startedAt: input.startedAt,
+    finishedAt: input.startedAt,
+    costEur: 0,
+    callCount: 0,
+    findingCount: input.findingCount,
+    unresolvedCount: input.unresolvedCount,
+    supersedesRunId: input.supersedesRunId ?? null,
+  };
+}
+
+export function newStoredEvent(input: {
+  readonly workspaceId: string;
+  readonly runId?: string | null;
+  readonly type: string;
+  readonly payload: unknown;
+  readonly createdAt: number;
+}): StoredEvent {
+  return {
+    id: nanoid(),
+    workspaceId: input.workspaceId,
+    runId: input.runId ?? null,
+    type: input.type,
+    payloadJson: JSON.stringify(input.payload),
+    createdAt: input.createdAt,
+  };
+}
+
+// Imported lazily to keep the mapper module free of engine imports cycles.
+
+// ---------------------------------------------------------------------------
+// Module-level API — every call site awaits these
+// ---------------------------------------------------------------------------
+
+export async function listWorkspaces(): Promise<WorkspaceView[]> {
+  return (await getStore()).listWorkspaces();
+}
+
+/**
+ * C1: the only workspaces a published artifact may contain.
+ *
+ * A static export bakes whatever the store holds at build time into the
+ * artifact, so the exclusion control has to sit where the artifact is
+ * produced. A workspace that is not flagged as demo holds real client data,
+ * whatever it contains today, so it is never published.
+ */
+export async function publishableWorkspaces(): Promise<WorkspaceView[]> {
+  const all = await listWorkspaces();
+  return all.filter((workspace) => workspace.isDemo);
+}
+
+/**
+ * C26: the founder's judgements, as the store holds them. The engine reads
+ * these, so they are fetched beside the rows rather than inside them.
+ */
+export async function claimTags(
+  slug: string,
+): Promise<ReadonlyMap<string, readonly StoredTag[]>> {
+  const store = await getStore();
+  if (!store.claimTags) return new Map<string, readonly StoredTag[]>();
+  return store.claimTags(slug);
+}
+
+/**
+ * C26: the founder's override of one stored judgement. This is the only
+ * write path allowed to change a polarity, and it is a human decision: the
+ * agent pipeline runs after the verdict and may never change it.
+ */
+export async function setEvidenceTag(
+  slug: string,
+  evidenceId: string,
+  claimId: string,
+  override: EvidenceTagOverride,
+): Promise<void> {
+  const store = await getStore();
+  if (!store.setEvidenceTag) {
+    throw new Error("STORE_DOES_NOT_SUPPORT_TAG_OVERRIDES");
+  }
+  await store.setEvidenceTag(slug, evidenceId, claimId, override);
+}
+
+export async function getWorkspace(slug: string): Promise<WorkspaceView | null> {
+  return (await getStore()).getWorkspace(slug);
+}
+
+export async function importEvidence(
+  slug: string,
+  csv: string,
+): Promise<ImportEvidenceResult> {
+  return (await getStore()).importEvidence(slug, csv);
+}
+
+export async function listRuns(slug: string): Promise<RunView[]> {
+  return (await getStore()).listRuns(slug);
+}
+
+export async function listRunIds(slug: string): Promise<string[]> {
+  return (await getStore()).listRunIds(slug);
+}
+
+export async function getRun(runId: string): Promise<RunView | null> {
+  return (await getStore()).getRun(runId);
+}
+
+export async function workspaceInputs(slug: string): Promise<WorkspaceInputs> {
+  return (await getStore()).workspaceInputs(slug);
+}
+
+export async function createRun(
+  slug: string,
+  providerId = "mock",
+  modelId = "mock-v1",
+): Promise<RunView> {
+  return (await getStore()).createRun(slug, providerId, modelId);
+}
+
+export async function addResolution(
+  runId: string,
+  claimId: string,
+  action: "downgrade" | "fund_gap" | "accept_limitation",
+  targetLevel: number | null,
+  falsifier: string,
+  note: string | null,
+): Promise<RunView> {
+  return (await getStore()).addResolution(
+    runId,
+    claimId,
+    action,
+    targetLevel,
+    falsifier,
+    note,
+  );
+}
+
+/**
+ * C3: the digest over the rows a run was computed from, re-derived from the
+ * rows as they stand now. A mismatch means the evidence behind the
+ * certificate changed after the run, so the certificate no longer describes
+ * the evidence it certifies.
+ */
+export async function isRunStale(run: RunView): Promise<boolean> {
+  const store = await getStore();
+  try {
+    const inputs = await store.workspaceInputs(run.workspaceSlug);
+    return computeInputHash(inputs.claims, inputs.rows) !== run.inputHash;
+  } catch {
+    // A workspace that cannot be read cannot be shown to have changed; the
+    // store's own verdict still stands.
+    return false;
+  }
+}
+
+/**
+ * C17: a recompute that produced a different verdict means the engine is not
+ * deterministic on that input, so neither the run that was recomputed nor
+ * the run that replaced it may be certified.
+ *
+ * The link is made through the finding hashes the divergence event carries
+ * and through the event's timestamp: a divergence concerns the runs that
+ * existed when it was recorded. A run started after the divergence is a
+ * fresh audit and is not blocked by it.
+ */
+export async function hasDiverged(store: Store, run: RunView): Promise<boolean> {
+  let events: readonly AuditEventView[];
+  try {
+    events = await store.auditEvents(run.workspaceSlug);
+  } catch {
+    return false;
+  }
+  for (const event of events) {
+    if (event.type !== "run.recompute_diverged") continue;
+    if (event.createdAt < run.startedAt) continue;
+    const payload = event.payload as {
+      readonly findingHash?: string;
+      readonly newFindingHash?: string;
+    } | null;
+    if (!payload) continue;
+    if (
+      payload.findingHash === run.findingHash ||
+      payload.newFindingHash === run.findingHash
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The export boundary. The store decides whether the findings are resolved;
+ * this layer adds the two checks only the server can make: the rows must
+ * still hash to the digest the run recorded (C3), and the verdict must not
+ * have been contradicted by a diverging recompute (C17).
+ */
+export async function exportGateState(runId: string): Promise<ExportGateState> {
+  const store = await getStore();
+  const base = await store.exportGate(runId);
+  const run = await store.getRun(runId);
+  if (!run) return { ...base, stale: false, diverged: false };
+
+  const stale = await isRunStale(run);
+  const diverged = await hasDiverged(store, run);
+  return {
+    ...base,
+    stale,
+    diverged,
+    ok: base.ok && !stale && !diverged,
+  };
+}
+
+/**
+ * The decision the export route asks for. The shape is the one the store
+ * contract defines; `exportGateState` carries the two extra checks.
+ */
+export async function exportGate(runId: string): Promise<ExportGateResult> {
+  const state = await exportGateState(runId);
+  return { ok: state.ok, unresolved: state.unresolved, empty: state.empty };
+}
+
+export async function markExported(runId: string): Promise<RunView> {
+  const store = await getStore();
+  const gate = await exportGateState(runId);
+  if (!gate.ok) {
+    if (gate.stale) throw new StaleExportError("STALE_INPUT");
+    if (gate.diverged) throw new StaleExportError("DIVERGED_RECOMPUTE");
+    throw new UnresolvedFindingsError(gate.unresolved);
+  }
+  return store.markExported(runId);
+}
+
+export async function recompute(
+  runId: string,
+  providerId: string,
+  modelId: string,
+): Promise<{ run: RunView; identical: boolean }> {
+  const store = await getStore();
+  const result = await store.recompute(runId, providerId, modelId);
+  await recordSupersession(store, runId, result.run, result.identical);
+  return result;
+}
+
+/**
+ * C17: the relationship between a run and the run it supersedes. The store
+ * owns the run documents; until it carries the link itself, the audit log
+ * carries it, which is where a reader looks for "what replaced this?".
+ */
+async function recordSupersession(
+  store: Store,
+  supersededRunId: string,
+  supersedingRun: RunView,
+  identical: boolean,
+): Promise<void> {
+  try {
+    const workspace = await store.getWorkspace(supersedingRun.workspaceSlug);
+    if (!workspace) return;
+    await store.recordPipelineLedger({
+      runId: supersedingRun.id,
+      workspaceId: workspace.id,
+      calls: [],
+      eventType: "run.supersedes",
+      payload: {
+        supersedesRunId: supersededRunId,
+        supersededByRunId: supersedingRun.id,
+        findingHash: supersedingRun.findingHash,
+        identical,
+      },
       createdAt: Date.now(),
-    })
-    .run();
+    });
+  } catch {
+    // The link is a record, not a gate: a failure to write it must not fail
+    // the recompute that already happened.
+  }
+}
+
+export async function auditEvents(slug: string): Promise<AuditEventView[]> {
+  return (await getStore()).auditEvents(slug);
+}
+
+export async function thresholdDefinitions(claimId: string): Promise<ThresholdView[]> {
+  return (await getStore()).thresholdDefinitions(claimId);
+}
+
+export async function listClaims(slug: string): Promise<ClaimView[]> {
+  return (await getStore()).listClaims(slug);
+}
+
+export async function createClaim(
+  slug: string,
+  input: CreateClaimInput,
+): Promise<ClaimView> {
+  return (await getStore()).createClaim(slug, input);
+}
+
+export async function workspaceMatrix(slug: string): Promise<MatrixView> {
+  return (await getStore()).workspaceMatrix(slug);
+}
+
+export async function confirmClaim(claimId: string): Promise<void> {
+  return (await getStore()).confirmClaim(claimId);
+}
+
+export async function recordPipelineLedger(input: PipelineLedgerInput): Promise<void> {
+  return (await getStore()).recordPipelineLedger(input);
+}
+
+/** Re-exported so callers can check the switch without importing the admin SDK. */
+export function firestoreConfigured(): boolean {
+  return isFirestoreConfigured();
 }

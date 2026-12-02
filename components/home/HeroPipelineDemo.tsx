@@ -15,6 +15,16 @@ const ACTS = [
 const ACT_DURATION_MS = 3600;
 const EASE_SWISS = [0.16, 1, 0.3, 1] as const;
 
+/**
+ * Entrances in this instrument slide; they do not fade.
+ *
+ * A container's opacity multiplies the opacity of every descendant, including
+ * text, so fading a panel drops its text below the 4.5:1 contrast floor for
+ * the length of the transition. Every act here carries text, and the org
+ * blocks hold a dimmed state for more than a second, so the slides below are
+ * what keep the instrument legible while it moves.
+ */
+
 const MATRIX_DATA = [
   {
     seg: "Clinics",
@@ -224,19 +234,19 @@ function ActRosterFunnel({
 }) {
   return (
     <motion.div
-      initial={{ opacity: 0, y: reducedMotion ? 0 : 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: reducedMotion ? 0 : -8 }}
+      initial={{ y: reducedMotion ? 0 : 8 }}
+      animate={{ y: 0 }}
+      exit={{ y: reducedMotion ? 0 : -8 }}
       transition={{ duration: 0.3, ease: EASE_SWISS }}
       className="space-y-3"
     >
       <div className="flex items-baseline justify-between">
-        <h3
+        <h2
           className="text-[22px] leading-none text-[var(--ink-primary)]"
           style={{ fontFamily: "'Cormorant Garamond', Georgia, serif" }}
         >
           {deduped ? "Independent organisations isolated." : "Ingesting interview roster"}
-        </h3>
+        </h2>
         <span
           className="border px-2 py-0.5 font-mono text-[9.5px] tracking-[0.1em] transition-colors duration-300"
           style={
@@ -354,20 +364,31 @@ function ActRosterFunnel({
           ].map((o, idx) => (
             <motion.div
               key={o.id}
-              initial={{ opacity: reducedMotion ? 1 : 0.35 }}
-              animate={{ opacity: deduped ? 1 : 0.45 }}
+              initial={{ y: reducedMotion ? 0 : 4 }}
+              animate={{ y: 0 }}
               transition={{ duration: 0.35, delay: idx * 0.08 }}
-              className="border px-2.5 py-2 font-mono text-[10px] tabular-nums bg-[var(--bg-elevated)]"
+              className="border px-2.5 py-2 font-mono text-[10px] tabular-nums bg-[var(--bg-elevated)] transition-colors duration-300"
               style={{
                 borderColor:
                   deduped && o.gold ? "var(--accent-graphic)" : "var(--border-hair)",
               }}
             >
               <div className="flex items-center justify-between">
-                <span className="text-[var(--ink-primary)]">{o.id}</span>
                 <span
+                  className={`transition-colors duration-300 ${
+                    deduped ? "text-[var(--ink-primary)]" : "text-[var(--ink-secondary)]"
+                  }`}
+                >
+                  {o.id}
+                </span>
+                <span
+                  className="transition-colors duration-300"
                   style={{
-                    color: o.gold ? "var(--accent-text)" : "var(--status-emerald)",
+                    color: deduped
+                      ? o.gold
+                        ? "var(--accent-text)"
+                        : "var(--status-emerald)"
+                      : "var(--ink-secondary)",
                   }}
                 >
                   {o.level}
@@ -388,9 +409,9 @@ function ActRosterFunnel({
 function ActCoverageMatrix({ reducedMotion }: { reducedMotion: boolean }) {
   return (
     <motion.div
-      initial={{ opacity: 0, y: reducedMotion ? 0 : 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: reducedMotion ? 0 : -8 }}
+      initial={{ y: reducedMotion ? 0 : 8 }}
+      animate={{ y: 0 }}
+      exit={{ y: reducedMotion ? 0 : -8 }}
       transition={{ duration: 0.3, ease: EASE_SWISS }}
       className="grid grid-cols-12 gap-5 items-center"
     >
@@ -424,8 +445,8 @@ function ActCoverageMatrix({ reducedMotion }: { reducedMotion: boolean }) {
                 return (
                   <motion.div
                     key={`${row.seg}-${cIdx}`}
-                    initial={{ opacity: reducedMotion ? 1 : 0 }}
-                    animate={{ opacity: 1 }}
+                    initial={{ y: reducedMotion ? 0 : 4 }}
+                    animate={{ y: 0 }}
                     transition={{
                       duration: 0.3,
                       delay: reducedMotion ? 0 : (rIdx * 4 + cIdx) * 0.04,
@@ -506,19 +527,19 @@ function ActWilsonCaliper({ reducedMotion }: { reducedMotion: boolean }) {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: reducedMotion ? 0 : 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: reducedMotion ? 0 : -8 }}
+      initial={{ y: reducedMotion ? 0 : 8 }}
+      animate={{ y: 0 }}
+      exit={{ y: reducedMotion ? 0 : -8 }}
       transition={{ duration: 0.3, ease: EASE_SWISS }}
       className="space-y-4"
     >
       <div className="flex items-baseline justify-between">
-        <h3
+        <h2
           className="text-[24px] leading-none text-[var(--status-emerald)]"
           style={{ fontFamily: "'Cormorant Garamond', Georgia, serif" }}
         >
           L6 Payment &middot; 3 orgs &middot; Supported
-        </h3>
+        </h2>
         <span
           className="border px-2 py-0.5 font-mono text-[9.5px] tracking-[0.08em]"
           style={{
@@ -659,9 +680,9 @@ function ActWilsonCaliper({ reducedMotion }: { reducedMotion: boolean }) {
 function ActEvidenceStatement({ reducedMotion }: { reducedMotion: boolean }) {
   return (
     <motion.div
-      initial={{ opacity: 0, y: reducedMotion ? 0 : 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: reducedMotion ? 0 : -8 }}
+      initial={{ y: reducedMotion ? 0 : 8 }}
+      animate={{ y: 0 }}
+      exit={{ y: reducedMotion ? 0 : -8 }}
       transition={{ duration: 0.3, ease: EASE_SWISS }}
       className="grid grid-cols-12 gap-4 items-stretch"
     >
@@ -669,12 +690,12 @@ function ActEvidenceStatement({ reducedMotion }: { reducedMotion: boolean }) {
       <div className="col-span-7 bg-[var(--bg-sheet)] text-[var(--ink-sheet)] border border-[var(--border-hair)] p-4 flex flex-col justify-between shadow-sm">
         <div>
           <div className="flex items-baseline justify-between border-b border-[var(--border-hair)] pb-2">
-            <h4
+            <h2
               className="text-[19px] leading-none tracking-[-0.02em]"
               style={{ fontFamily: "'Cormorant Garamond', Georgia, serif" }}
             >
               Evidence Statement
-            </h4>
+            </h2>
             <span className="font-mono text-[8.5px] text-[var(--ink-muted)]">16 ORGS</span>
           </div>
 

@@ -1,42 +1,33 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { seedDatabase } from "../db/seed-data";
-import { sqlite } from "../db/client";
-import { evidence, runs } from "../db/schema";
-import { eq } from "drizzle-orm";
-import { db } from "../db/client";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
 import {
   UnresolvedFindingsError,
   addResolution,
   createRun,
   exportGate,
+  getRun,
+  importEvidence,
   listRuns,
   listWorkspaces,
   markExported,
   recompute,
-  importEvidence,
+  workspaceInputs,
   workspaceMatrix,
 } from "../server/store";
 
 const LONG_FALSIFIER =
   "If fewer than 3 of 5 cold budget holders sign a prepayment letter, abandon the L6 willingness-to-pay claim.";
 
-beforeAll(() => {
-  seedDatabase();
-});
-
-afterAll(() => {
-  sqlite.close();
-});
-
-describe("the database-backed checkpoint", () => {
-  it("seeds four synthetic demo workspaces", () => {
-    const workspaces = listWorkspaces();
+describe("the store-backed checkpoint", () => {
+  it("seeds four synthetic demo workspaces", async () => {
+    const workspaces = await listWorkspaces();
     expect(workspaces).toHaveLength(4);
     expect(workspaces.every((workspace) => workspace.isDemo)).toBe(true);
   });
 
-  it("exposes sorted contributing aliases on each coverage cell", () => {
-    const matrix = workspaceMatrix("underpowered");
+  it("exposes sorted contributing aliases on each coverage cell", async () => {
+    const matrix = await workspaceMatrix("underpowered");
     expect(matrix.cells["SMB retail::user"]).toEqual({
       rows: 8,
       orgs: 4,
@@ -46,8 +37,8 @@ describe("the database-backed checkpoint", () => {
     expect(matrix.cells["SMB retail::economic"]).toBeUndefined();
   });
 
-  it("blocks a run whose finding is not SUPPORTED", () => {
-    const run = createRun("underpowered");
+  it("blocks a run whose finding is not SUPPORTED", async () => {
+    const run = await createRun("underpowered");
     expect(run.status).toBe("BLOCKED");
     expect(run.findings).toHaveLength(1);
     expect(run.findings[0]).toMatchObject({
@@ -55,24 +46,38 @@ describe("the database-backed checkpoint", () => {
       level: 2,
       binding: "type",
     });
-    expect(exportGate(run.id)).toEqual({
+    expect(await exportGate(run.id)).toEqual({
       ok: false,
       unresolved: [run.findings[0]!.claimId],
       empty: false,
     });
-    expect(() => markExported(run.id)).toThrow(UnresolvedFindingsError);
+    await expect(markExported(run.id)).rejects.toThrow(UnresolvedFindingsError);
   });
 
-  it("enforces the export gate in the database, not just the service", () => {
-    const run = createRun("wrong-population");
-    expect(() =>
-      db.update(runs).set({ status: "EXPORTED" }).where(eq(runs.id, run.id)).run(),
-    ).toThrow(/unresolved findings/);
+  it("enforces the export gate in the store and in the rules, not just in the route", async () => {
+    const run = await createRun("wrong-population");
+
+    // The service refuses the export...
+    await expect(markExported(run.id)).rejects.toThrow(UnresolvedFindingsError);
+    // ...and the refused write left the run untouched.
+    const after = await getRun(run.id);
+    expect(after?.status).not.toBe("EXPORTED");
+
+    // The rules layer refuses a client write that would bypass the service:
+    // a client may not set EXPORTED while the checkpoint is open, and it may
+    // not change the counters the rule reads.
+    const rules = readFileSync(path.join(process.cwd(), "firestore.rules"), "utf8");
+    expect(rules).toMatch(/request\.resource\.data\.status\s*!=\s*'EXPORTED'/);
+    expect(rules).toMatch(/function exportGateIsOpen\(\)/);
+    expect(rules).toMatch(/resource\.data\.unresolvedCount\s*==\s*0/);
+    expect(rules).toMatch(/resource\.data\.findingCount\s*>\s*0/);
+    // The counters the rule reads are immutable for clients.
+    expect(rules).toMatch(/'findingCount', 'unresolvedCount'/);
   });
 
-  it("requires a substantive falsifier before resolving", () => {
-    const run = createRun("ambiguous");
-    expect(() =>
+  it("requires a substantive falsifier before resolving", async () => {
+    const run = await createRun("ambiguous");
+    await expect(
       addResolution(
         run.id,
         run.findings[0]!.claimId,
@@ -81,12 +86,12 @@ describe("the database-backed checkpoint", () => {
         "too weak",
         null,
       ),
-    ).toThrow(/at least 40 characters/);
+    ).rejects.toThrow(/at least 40 characters/);
   });
 
-  it("allows export only after every finding is resolved", () => {
-    const run = createRun("underpowered");
-    const resolved = addResolution(
+  it("allows export only after every finding is resolved", async () => {
+    const run = await createRun("underpowered");
+    const resolved = await addResolution(
       run.id,
       run.findings[0]!.claimId,
       "fund_gap",
@@ -99,12 +104,12 @@ describe("the database-backed checkpoint", () => {
       action: "fund_gap",
       targetLevel: 4,
     });
-    expect(markExported(run.id).status).toBe("EXPORTED");
+    expect((await markExported(run.id)).status).toBe("EXPORTED");
   });
 
-  it("recomputes to a byte-identical finding hash under another provider", () => {
-    const run = createRun("clean");
-    const { identical, run: fresh } = recompute(
+  it("recomputes to a byte-identical finding hash under another provider", async () => {
+    const run = await createRun("clean");
+    const { identical, run: fresh } = await recompute(
       run.id,
       "gemini",
       "gemini-flash-lite-latest",
@@ -118,10 +123,12 @@ describe("the database-backed checkpoint", () => {
     );
   });
 
-  it("keeps runs visible in the audit log", () => {
-    const workspaces = listWorkspaces();
+  it("keeps runs visible in the audit log", async () => {
+    const workspaces = await listWorkspaces();
     const underpowered = workspaces.find((item) => item.slug === "underpowered")!;
-    expect(listRuns("underpowered").length).toBeGreaterThanOrEqual(underpowered.runCount);
+    expect((await listRuns("underpowered")).length).toBeGreaterThanOrEqual(
+      underpowered.runCount,
+    );
   });
 });
 
@@ -133,35 +140,36 @@ const FORMULA_ROW =
   "imp-2,imp-org-2,CD,SMB retail,technical,conference,cold,3,2026-02-03,30,=cmd|calc notes";
 
 describe("roster import", () => {
-  it("rejects invalid rows with a line number instead of failing the file", () => {
+  it("rejects invalid rows with a line number instead of failing the file", async () => {
     const csv = [HEADER, "bad-1,bad-org,EF,SMB retail,economic,linkedin,cold,9,2026-02-04,10,notes"].join("\n");
-    const result = importEvidence("underpowered", csv);
+    const result = await importEvidence("underpowered", csv);
     expect(result.imported).toBe(0);
     expect(result.errors[0]?.line).toBe(2);
   });
 
-  it("redacts PII, strips formula prefixes and is idempotent", () => {
+  it("redacts PII, preserves formula-looking notes and is idempotent", async () => {
     const csv = [HEADER, GOOD_ROW, FORMULA_ROW].join("\n");
-    const first = importEvidence("underpowered", csv);
+    const first = await importEvidence("underpowered", csv);
     expect(first.imported).toBe(2);
     expect(first.redacted).toBe(2);
 
-    const before = listWorkspaces().find((workspace) => workspace.slug === "underpowered")!.evidenceCount;
-    const second = importEvidence("underpowered", csv);
+    const before = (await listWorkspaces()).find(
+      (workspace) => workspace.slug === "underpowered",
+    )!.evidenceCount;
+    const second = await importEvidence("underpowered", csv);
     expect(second.imported).toBe(0);
     expect(second.duplicates).toBe(2);
-    const after = listWorkspaces().find((workspace) => workspace.slug === "underpowered")!.evidenceCount;
+    const after = (await listWorkspaces()).find(
+      (workspace) => workspace.slug === "underpowered",
+    )!.evidenceCount;
     expect(after).toBe(before);
 
-    const stored = db
-      .select()
-      .from(evidence)
-      .where(eq(evidence.importBatch, first.batchId))
-      .all();
-    expect(stored).toHaveLength(2);
-    expect(stored.every((row) => row.notesRaw === null)).toBe(true);
-    expect(stored.some((row) => row.notesRedacted?.includes("[EMAIL]"))).toBe(true);
-    expect(stored.every((row) => !/^=/.test(row.notesRedacted ?? ""))).toBe(true);
-    expect(stored.every((row) => !row.notesRedacted?.includes("a@b.com"))).toBe(true);
+    const { rows } = await workspaceInputs("underpowered");
+    // The email is redacted...
+    expect(rows.some((row) => row.notes.includes("[EMAIL]"))).toBe(true);
+    // ...formula-looking text is preserved (and flagged), not silently rewritten...
+    expect(rows.some((row) => row.notes.includes("=cmd|calc"))).toBe(true);
+    // ...and the raw address never reaches the store.
+    expect(rows.every((row) => !row.notes.includes("a@b.com"))).toBe(true);
   });
 });

@@ -86,6 +86,50 @@ service cloud.firestore {
     //   - finishedAt: timestamp, int, or null (optional)
     //   - costEur: number (required, 0..10000)
     //   - callCount: int (required, 0..10000)
+    //   - findingCount: int (optional, server-maintained, immutable for clients)
+    //   - unresolvedCount: int (optional, server-maintained, immutable for clients)
+    //   - supersedesRunId: string or null (optional, server-maintained, immutable for clients)
+    //
+    // Subcollection: workspaces/{workspaceId}/runs/{runId}/findings
+    // Document ID: {findingId}
+    // Fields:
+    //   - runId: string (required)
+    //   - claimId: string (required)
+    //   - level: int (required, 1..6)
+    //   - support: int (required)
+    //   - breadth: int (required)
+    //   - saturation: string or null (optional)
+    //   - intervalJson: string or null (optional)
+    //   - finding: string (required, enum: SUPPORTED, DOWNGRADE, IMPRECISE, WRONG_POPULATION, UNTOUCHED)
+    //   - bindingCode: string or null (optional)
+    //   - coverageJson: string (required)
+    //   - diagnosticsJson: string (required)
+    //   - explanation: string or null (optional)
+    //   Server-only: the checkpoint ledger cannot be edited by a client.
+    //
+    // Subcollection: workspaces/{workspaceId}/runs/{runId}/resolutions
+    // Document ID: {resolutionId}
+    // Fields:
+    //   - runId: string (required)
+    //   - claimId: string (required)
+    //   - action: string (required, enum: downgrade, fund_gap, accept_limitation)
+    //   - targetLevel: int or null (optional, 1..6)
+    //   - falsifier: string (required, min 40 chars)
+    //   - note: string or null (optional)
+    //   - resolvedAt: timestamp or int (required)
+    //   Server-only: the checkpoint ledger cannot be edited by a client.
+    //
+    // Subcollection: workspaces/{workspaceId}/claims/{claimId}/thresholds
+    // Document ID: {thresholdId}
+    // Server-only.
+    //
+    // Subcollection: workspaces/{workspaceId}/claims/{claimId}/tags
+    // Document ID: {tagId}
+    // Server-only.
+    //
+    // Collection: modelCalls
+    // Document ID: {callId}
+    // Server-only: provider call records.
     //
     // Subcollection: workspaces/{workspaceId}/events
     // Document ID: {eventId}
@@ -104,6 +148,17 @@ service cloud.firestore {
 
     function isAuthenticated() {
       return request.auth != null;
+    }
+
+    // The identity requirement, enforced where a client cannot bypass it.
+    //
+    // The product requires a proven email address before it treats an account
+    // as a founder. A React branch is not an enforcement boundary: a direct
+    // Firestore client never executes it, so the check has to live here. The
+    // token claim is the authority — the client cannot assert it.
+    function isEmailVerified() {
+      return isAuthenticated() &&
+        request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
@@ -185,6 +240,24 @@ service cloud.firestore {
         get(workspacePath(workspaceId)).data.isDemo == true;
     }
 
+    // The export gate, in the rules layer.
+    //
+    // A run may only be marked EXPORTED when every non-SUPPORTED finding has
+    // been resolved. The server keeps `unresolvedCount` and `findingCount` on
+    // the run document, and the Admin SDK (which bypasses these rules) is the
+    // only writer allowed to change them, so a client cannot open the gate by
+    // writing its own counters. A run with no findings at all certifies
+    // nothing and can never be exported as verified.
+    //
+    // Firestore rules cannot enumerate a subcollection, so the rule reads the
+    // server-maintained counters instead of the findings themselves. The
+    // authoritative check still happens inside the transaction that writes the
+    // status (see server/firestore-store.ts).
+    function exportGateIsOpen() {
+      return resource.data.unresolvedCount == 0 &&
+        resource.data.findingCount > 0;
+    }
+
     // ===============================================================
     // Domain Validators
     // ===============================================================
@@ -192,17 +265,20 @@ service cloud.firestore {
     function isValidUser(data, userId) {
       return hasOnlyAllowedFields([
           'uid', 'email', 'displayName', 'firstName', 'lastName',
-          'mobileNumber', 'photoURL', 'createdAt', 'updatedAt'
+          'mobileNumber', 'photoURL', 'providerId', 'createdAt', 'updatedAt'
         ]) &&
         hasRequiredFields(['uid', 'createdAt']) &&
         data.uid is string &&
         data.uid == userId &&
         isTimestampOrEpoch(data.createdAt) &&
-        (!( 'email' in data ) || data.email == null || isValidEmail(data.email)) &&
+        // The profile email must be the authenticated account's email.
+        (!( 'email' in data ) || data.email == null ||
+          (isValidEmail(data.email) && data.email == request.auth.token.email)) &&
         isOptionalNullableString(data, 'displayName', 100) &&
         isOptionalNullableString(data, 'firstName', 80) &&
         isOptionalNullableString(data, 'lastName', 80) &&
         isOptionalNullableString(data, 'mobileNumber', 32) &&
+        isOptionalNullableString(data, 'providerId', 100) &&
         (!( 'photoURL' in data ) || data.photoURL == null || isValidUrl(data.photoURL)) &&
         isOptionalNullableTimestampOrEpoch(data, 'updatedAt');
     }
@@ -298,7 +374,8 @@ service cloud.firestore {
       return hasOnlyAllowedFields([
           'workspaceId', 'status', 'engineVersion', 'thresholdVersion',
           'inputHash', 'findingHash', 'providerId', 'modelId',
-          'startedAt', 'finishedAt', 'costEur', 'callCount'
+          'startedAt', 'finishedAt', 'costEur', 'callCount',
+          'findingCount', 'unresolvedCount', 'supersedesRunId'
         ]) &&
         hasRequiredFields([
           'workspaceId', 'status', 'engineVersion', 'thresholdVersion',
@@ -315,7 +392,10 @@ service cloud.firestore {
         isTimestampOrEpoch(data.startedAt) &&
         isOptionalNullableTimestampOrEpoch(data, 'finishedAt') &&
         data.costEur is number && data.costEur >= 0 && data.costEur <= 10000 &&
-        data.callCount is int && data.callCount >= 0 && data.callCount <= 10000;
+        data.callCount is int && data.callCount >= 0 && data.callCount <= 10000 &&
+        (!('findingCount' in data) || data.findingCount == null || (data.findingCount is int && data.findingCount >= 0 && data.findingCount <= 100000)) &&
+        (!('unresolvedCount' in data) || data.unresolvedCount == null || (data.unresolvedCount is int && data.unresolvedCount >= 0 && data.unresolvedCount <= 100000)) &&
+        (!('supersedesRunId' in data) || data.supersedesRunId == null || isNonEmptyString(data.supersedesRunId, 128));
     }
 
     function isValidEvent(data, workspaceId) {
@@ -352,59 +432,104 @@ service cloud.firestore {
       allow read: if isAuthenticated() &&
         (resource.data.ownerId == request.auth.uid || resource.data.isDemo == true);
       allow create: if isAuthenticated() &&
+        isEmailVerified() &&
         request.resource.data.ownerId == request.auth.uid &&
         request.resource.data.isDemo == false &&
         isValidWorkspace(request.resource.data);
       allow update: if isAuthenticated() &&
+        isEmailVerified() &&
         resource.data.ownerId == request.auth.uid &&
         isValidWorkspace(request.resource.data) &&
         areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'isDemo']);
       allow delete: if isAuthenticated() &&
+        isEmailVerified() &&
         resource.data.ownerId == request.auth.uid;
 
       // Claims subcollection
       match /claims/{claimId} {
         allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
         allow create: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidClaim(request.resource.data, workspaceId);
         allow update: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidClaim(request.resource.data, workspaceId) &&
           areImmutableFieldsUnchanged(['workspaceId', 'createdAt']);
-        allow delete: if isParentWorkspaceOwner(workspaceId);
+        allow delete: if isParentWorkspaceOwner(workspaceId) && isEmailVerified();
       }
 
       // Evidence subcollection
       match /evidence/{evidenceId} {
         allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
         allow create: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidEvidence(request.resource.data, workspaceId);
         allow update: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidEvidence(request.resource.data, workspaceId) &&
           areImmutableFieldsUnchanged(['workspaceId', 'createdAt']);
-        allow delete: if isParentWorkspaceOwner(workspaceId);
+        allow delete: if isParentWorkspaceOwner(workspaceId) && isEmailVerified();
       }
 
       // Runs subcollection
       match /runs/{runId} {
         allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
         allow create: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidRun(request.resource.data, workspaceId);
         allow update: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidRun(request.resource.data, workspaceId) &&
-          areImmutableFieldsUnchanged(['workspaceId', 'startedAt']);
-        allow delete: if isParentWorkspaceOwner(workspaceId);
+          areImmutableFieldsUnchanged(['workspaceId', 'startedAt', 'findingCount', 'unresolvedCount', 'supersedesRunId']) &&
+          // The export gate: a client may not mark a run EXPORTED while the
+          // checkpoint is open, and it may not forge the counters the gate
+          // reads.
+          (request.resource.data.status != 'EXPORTED' || exportGateIsOpen());
+        allow delete: if isParentWorkspaceOwner(workspaceId) && isEmailVerified();
+      }
+
+      // The checkpoint ledger is server-only. A client may read it, never
+      // write it: the findings and the resolutions are the evidence behind
+      // the export gate.
+      match /runs/{runId}/findings/{findingId} {
+        allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
+        allow write: if false;
+      }
+
+      match /runs/{runId}/resolutions/{resolutionId} {
+        allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
+        allow write: if false;
+      }
+
+      // Thresholds and relevance tags belong to the server: they are the
+      // engine's inputs, never a client's to edit.
+      match /claims/{claimId}/thresholds/{thresholdId} {
+        allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
+        allow write: if false;
+      }
+
+      match /claims/{claimId}/tags/{tagId} {
+        allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
+        allow write: if false;
       }
 
       // Events subcollection
       match /events/{eventId} {
         allow read: if isParentWorkspaceOwner(workspaceId) || isParentWorkspaceDemo(workspaceId);
         allow create: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidEvent(request.resource.data, workspaceId);
         allow update: if isParentWorkspaceOwner(workspaceId) &&
+          isEmailVerified() &&
           isValidEvent(request.resource.data, workspaceId) &&
           areImmutableFieldsUnchanged(['workspaceId', 'createdAt']);
-        allow delete: if isParentWorkspaceOwner(workspaceId);
+        allow delete: if isParentWorkspaceOwner(workspaceId) && isEmailVerified();
       }
+    }
+
+    // Provider call records are server-only.
+    match /modelCalls/{callId} {
+      allow read, write: if false;
     }
 
     // Default deny all other paths

@@ -22,6 +22,32 @@ const FINDING_STATUS: Record<string, { label: string; color: string; bg: string;
   },
 };
 
+/**
+ * C26: the relevance and polarity of one interview, in words. The founder
+ * reads this before they present the finding, so the wording says what the
+ * engine did with the row, not what a boolean was set to.
+ */
+function relevanceLabel(bearsOn: boolean, polarity: string | null): string {
+  if (!bearsOn) return "not about this claim — excluded";
+  if (polarity === "contradicts") return "contradicts this claim";
+  if (polarity === "ambiguous") return "neither supports nor contradicts";
+  if (polarity === "supports") return "supports this claim";
+  return "no polarity recorded";
+}
+
+/** C26: how the judgements shaped the count behind the level. */
+function countLabel(tags: readonly { bearsOn: boolean; polarity: string | null }[]): string {
+  const excluded = tags.filter((tag) => !tag.bearsOn).length;
+  const contradicts = tags.filter(
+    (tag) => tag.bearsOn && tag.polarity === "contradicts",
+  ).length;
+  const parts: string[] = [];
+  if (excluded > 0) parts.push(`${excluded} excluded from the count`);
+  if (contradicts > 0) parts.push(`${contradicts} contradicting`);
+  if (parts.length === 0) return "Every interview counted as support.";
+  return `${parts.join(" · ")}.`;
+}
+
 export function FindingRow({
   finding,
   onResolve,
@@ -176,12 +202,12 @@ export function FindingRow({
           {finding.trace.tags.length === 0 ? (
             <p className="text-[var(--ink-muted)]">No relevance tags stored for this claim.</p>
           ) : (
-            <div>
+            <div data-testid="finding-trace-tags">
               <p className="label mb-2">Evidence tags ({finding.trace.tags.length})</p>
               <ul className="space-y-1">
                 {finding.trace.tags.map((tag) => (
                   <li key={tag.evidenceId} className="mono text-xs text-[var(--ink-muted)]">
-                    {tag.alias} · bearsOn={String(tag.bearsOn)} · {tag.polarity ?? "—"} ·{" "}
+                    {tag.alias} · {relevanceLabel(tag.bearsOn, tag.polarity)} ·{" "}
                     {tag.producer}
                     {tag.overriddenByUser ? (
                       <span style={{ color: "var(--gold)" }}> · human override</span>
@@ -189,6 +215,9 @@ export function FindingRow({
                   </li>
                 ))}
               </ul>
+              <p className="mt-2 text-xs text-[var(--ink-muted)]">
+                {countLabel(finding.trace.tags)}
+              </p>
             </div>
           )}
           <p className="text-xs text-[var(--ink-faint)]">

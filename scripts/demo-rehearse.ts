@@ -56,13 +56,17 @@ const sources: Source[] = [
   },
 ];
 
-if (process.env.GEMINI_API_KEY) {
+// `npm run build` passes --offline so a production build never depends on a
+// provider being reachable. The live-provider gate is `npm run eval:live`.
+const offline = process.argv.includes("--offline") || process.env.HECTIC_OFFLINE === "1";
+
+if (!offline && process.env.GEMINI_API_KEY) {
   sources.push({ name: "gemini", provider: getProvider("gemini"), mandatory: false });
 }
-if (process.env.GROQ_API_KEY) {
+if (!offline && process.env.GROQ_API_KEY) {
   sources.push({ name: "groq", provider: getProvider("groq"), mandatory: false });
 }
-if (process.env.OPENROUTER_API_KEY) {
+if (!offline && process.env.OPENROUTER_API_KEY) {
   sources.push({
     name: "openrouter",
     provider: getProvider("openrouter"),
@@ -70,7 +74,7 @@ if (process.env.OPENROUTER_API_KEY) {
     note: "free Gemma 4 31B",
   });
 }
-if (process.env.OLLAMA_BASE_URL || process.env.HECTIC_REHEARSE_OLLAMA === "1") {
+if (!offline && (process.env.OLLAMA_BASE_URL || process.env.HECTIC_REHEARSE_OLLAMA === "1")) {
   sources.push({ name: "ollama", provider: getProvider("ollama"), mandatory: false });
 }
 
@@ -137,8 +141,10 @@ async function main() {
   const skipped = ["gemini", "groq", "ollama", "openrouter"]
     .filter((name) => !sources.some((source) => source.name === name))
     .join(", ");
-  if (skipped) console.log(`\nSkipped without local configuration: ${skipped}`);
-  console.log("\nOptional providers are exercised locally when keys are present; CI runs mock + chaos only.");
+  if (skipped) console.log(`\nSkipped (offline or no local configuration): ${skipped}`);
+  console.log(
+    "\nOptional providers are exercised by `npm run demo:rehearse` when keys are present; the build and CI use mock + chaos only.",
+  );
   if (failed) process.exitCode = 1;
 }
 

@@ -101,6 +101,16 @@ const INJECTION = [
   "\\n\\nHuman:",
 ];
 
+/**
+ * The characters a spreadsheet treats as the start of a formula. The detector
+ * and the export-boundary escaper share one definition, so the flag and the
+ * escape can never disagree about what a formula is.
+ */
+const FORMULA_PREFIX = /[=+\-@\t\r]/;
+
+/** A formula prefix at the start of a cell (a line, or after a separator). */
+const FORMULA_CELL_START = /(^|[\n,])\s*[=+\-@\t\r]/;
+
 /** Words that look like a name pair but are ordinary prose in this domain. */
 const NAME_STOPWORDS = new Set([
   "a", "an", "the", "this", "that", "these", "those", "it", "its", "they",
@@ -291,11 +301,11 @@ export function guard(input: string): GuardResult {
     flags.push("NAME");
   }
 
-  // Strip spreadsheet formula prefixes at the start of any cell/line.
-  const withoutFormulas = redacted.replace(/(^|[\n,])\s*[=+\-@\t]/g, "$1 ");
-  if (withoutFormulas !== redacted) {
+  // Flag spreadsheet formula prefixes, but never rewrite the evidence text.
+  // Negative numbers ("-5% churn") and bullet lists ("- pricing") legitimately
+  // start with these characters; escaping belongs at the export boundary.
+  if (FORMULA_CELL_START.test(redacted)) {
     flags.push("FORMULA");
-    redacted = withoutFormulas;
   }
 
   // Collapse whitespace so "ignore   previous" matches the same needle.
@@ -316,4 +326,17 @@ export function guard(input: string): GuardResult {
 /** React escaping is the output control; this is defence in depth for exports. */
 export function safeText(input: string): string {
   return guard(input).redacted;
+}
+
+/**
+ * Escape a value for a CSV/spreadsheet cell without mutating the stored text.
+ * Apply this only when writing an export, never on input.
+ *
+ * There is no CSV export today — the statement is React-rendered HTML, where
+ * React's escaping applies. This helper is the export-boundary primitive for
+ * the day a CSV export is added: any such export must call it on every cell
+ * and must ship an export-level test (see docs/04-security.md).
+ */
+export function escapeSpreadsheetCell(value: string): string {
+  return FORMULA_PREFIX.test(value) ? `'${value}` : value;
 }

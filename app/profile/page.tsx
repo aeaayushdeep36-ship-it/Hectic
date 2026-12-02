@@ -17,6 +17,7 @@ import { AuthBar } from "@/components/AuthBar";
 import { useAuth } from "@/components/AuthProvider";
 import { HecticLogo } from "@/components/HecticLogo";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { MIN_PASSWORD_LENGTH } from "@/lib/account-validation";
 import { createGoogleProvider, getFirebaseDb } from "@/lib/firebase";
 
 export default function ProfilePage() {
@@ -71,11 +72,12 @@ export default function ProfilePage() {
 
   if (loading || !user) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
-        <p className="font-mono-tabular text-[12px] text-[var(--ink-muted)]">
+      <main className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+        <h1 className="sr-only">Profile</h1>
+        <p role="status" className="font-mono-tabular text-[12px] text-[var(--ink-muted)]">
           LOADING PROFILE…
         </p>
-      </div>
+      </main>
     );
   }
 
@@ -97,8 +99,8 @@ export default function ProfilePage() {
     setPwError(null);
     setPwSuccess(null);
 
-    if (newPassword.length < 6) {
-      setPwError("New password must be at least 6 characters.");
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      setPwError(`New password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -139,12 +141,12 @@ export default function ProfilePage() {
     setPwError(null);
     setPwSuccess(null);
 
-    if (newPassword.length < 6) {
-      setPwError("New password must be at least 6 characters.");
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      setPwError(`New password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
       return;
     }
     if (newPassword !== confirmPassword) {
-      setPwError("New passwords do not match.");
+      setPwError("Passwords do not match.");
       return;
     }
 
@@ -201,10 +203,10 @@ export default function ProfilePage() {
 
       <main className="flex-1 mx-auto w-full max-w-[760px] px-6 py-14 space-y-8">
         <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
+          initial={{ y: 8 }}
+          animate={{ y: 0 }}
           transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
-          className="bg-[var(--bg-surface)] border border-[var(--border-hair)] rounded-none"
+          className="bg-[var(--bg-surface)] border border(--var(--border-hair)] rounded-none"
         >
           {/* Identity Header */}
           <div className="p-8 border-b border-[var(--border-hair)] flex flex-wrap items-center justify-between gap-6">
@@ -306,8 +308,8 @@ export default function ProfilePage() {
 
         {/* Change Password Section */}
         <motion.section
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
+          initial={{ y: 8 }}
+          animate={{ y: 0 }}
           transition={{ duration: 0.24, delay: 0.05, ease: [0.16, 1, 0.3, 1] }}
           className="bg-[var(--bg-surface)] border border-[var(--border-hair)] rounded-none"
         >
@@ -349,10 +351,10 @@ export default function ProfilePage() {
                     id="new-password"
                     type="password"
                     required
-                    minLength={6}
+                    minLength={MIN_PASSWORD_LENGTH}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Min. 6 chars"
+                    placeholder={`Min. ${MIN_PASSWORD_LENGTH} chars`}
                     className="w-full px-3.5 py-2 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] text-[13px] text-[var(--ink-primary)] focus:border-[var(--accent-graphic)] focus:outline-none"
                   />
                 </div>
@@ -367,7 +369,7 @@ export default function ProfilePage() {
                     id="confirm-password"
                     type="password"
                     required
-                    minLength={6}
+                    minLength={MIN_PASSWORD_LENGTH}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Repeat password"
@@ -422,10 +424,10 @@ export default function ProfilePage() {
                     id="oauth-new-password"
                     type="password"
                     required
-                    minLength={6}
+                    minLength={MIN_PASSWORD_LENGTH}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Min. 6 chars"
+                    placeholder={`Min. ${MIN_PASSWORD_LENGTH} chars`}
                     className="w-full px-3.5 py-2 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] text-[13px] text-[var(--ink-primary)] focus:border-[var(--accent-graphic)] focus:outline-none"
                   />
                 </div>
@@ -440,7 +442,7 @@ export default function ProfilePage() {
                     id="oauth-confirm-password"
                     type="password"
                     required
-                    minLength={6}
+                    minLength={MIN_PASSWORD_LENGTH}
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Repeat password"

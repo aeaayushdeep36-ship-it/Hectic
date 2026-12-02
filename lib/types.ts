@@ -15,7 +15,13 @@ export type EvidenceTypeName =
   | "investment"
   | "payment";
 
-export type Role = "economic" | "technical" | "user" | "influencer" | "none";
+/**
+ * The roles the domain knows. Declared here, next to the type, so a client
+ * component can list them without importing the schema layer.
+ */
+export const ROLES = ["economic", "technical", "user", "influencer", "none"] as const;
+
+export type Role = (typeof ROLES)[number];
 
 export type Relationship =
   | "founder_network"
@@ -53,7 +59,29 @@ export interface PopulationSpec {
   readonly roles?: readonly Role[];
 }
 
-export type EvidencePolarity = "supports" | "contradicts";
+/**
+ * The judgement an interview carries for one claim.
+ *
+ * `ambiguous` is deliberately a member of the vocabulary: an interview that
+ * neither supports nor contradicts a claim must count as neither, never as
+ * support by default.
+ */
+export type EvidencePolarity = "supports" | "contradicts" | "ambiguous";
+
+/**
+ * A claim-scoped judgement about one evidence row.
+ *
+ * Polarity is a property of the (evidence, claim) pair, not of the evidence
+ * row alone: the same interview can support one claim and contradict another.
+ * The engine therefore receives these beside the rows, keyed by claim.
+ */
+export interface ClaimTag {
+  readonly evidenceId: string;
+  readonly claimId: string;
+  /** False when the founder marked the row as not bearing on the claim. */
+  readonly bearsOn: boolean;
+  readonly polarity: EvidencePolarity;
+}
 
 export interface EvidenceRow {
   readonly id: string;
@@ -137,6 +165,8 @@ export interface Coverage {
   readonly allOrgsByLevel: Readonly<Partial<Record<EvidenceLevel, number>>>;
   readonly orgsByLevel: Readonly<Partial<Record<EvidenceLevel, number>>>;
   readonly matrix: readonly CoverageCell[];
+  /** True when the matrix was capped by the caller's response budget. */
+  readonly matrixTruncated?: boolean;
   readonly diagnostics: CoverageDiagnostics;
 }
 

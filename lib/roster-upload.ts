@@ -6,6 +6,9 @@
 
 import Papa from "papaparse";
 import { parseRoster } from "./csv";
+import { guard } from "./guard";
+import type { EvidenceRow } from "./types";
+import type { ParsedWorkerEvidenceResponse } from "./worker-api";
 
 export const ROSTER_REQUIRED_COLUMNS = [
   "id",
@@ -137,4 +140,100 @@ export async function parseRosterUpload(
     invalidRowCount: validated.errors.length,
     csv,
   };
+}
+
+/**
+ * Redact and validate a roster on the device. This is the path the app uses:
+ * raw interview notes (third-party PII) must never leave the browser before
+ * `guard()` has run. The Worker endpoint remains only as a compatibility shim.
+ */
+export function parseEvidenceLocally(csv: string): ParsedWorkerEvidenceResponse {
+  const parsed = parseRoster(csv);
+  const rows = parsed.rows.map((row) => {
+    const notes = guard(row.notes ?? "");
+    const alias = guard(row.alias);
+    return {
+      ...row,
+      alias: alias.redacted,
+      notes: notes.redacted,
+      redacted: notes.flags.length > 0 || alias.flags.length > 0,
+      injected: notes.injected || alias.injected,
+    };
+  });
+
+  return {
+    rows,
+    errors: parsed.errors.map((error) => ({ row: error.line, reason: error.message })),
+    batchId: localBatchId(rows.map((row) => [row.id, row.orgId])),
+  };
+}
+
+export interface RedactedRoster {
+  /** The redacted rows, ready to store. */
+  readonly rows: readonly EvidenceRow[];
+  /** The same rows as CSV text. Only the redacted form is ever serialised. */
+  readonly csv: string;
+  readonly errors: readonly { row: number; reason: string }[];
+  /** Every guard flag the roster raised, FORMULA included. */
+  readonly flags: readonly string[];
+}
+
+/**
+ * Redact a roster on the device and return a CSV that carries only the
+ * redacted form.
+ *
+ * The import route takes CSV, so the browser redacts first and sends the
+ * redacted text: the raw file — third-party names, emails, phone numbers and
+ * any column the product does not read — never crosses a socket and never
+ * reaches a server process.
+ */
+export function redactRosterCsv(csv: string): RedactedRoster {
+  const parsed = parseRoster(csv);
+  const flags = new Set<string>();
+  const rows = parsed.rows.map((row) => {
+    const notes = guard(row.notes ?? "");
+    const alias = guard(row.alias);
+    for (const flag of [...notes.flags, ...alias.flags]) flags.add(flag);
+    return {
+      ...row,
+      alias: alias.redacted,
+      notes: notes.redacted,
+    };
+  });
+
+  const redactedCsv = Papa.unparse(
+    rows.map((row) => ({
+      id: row.id,
+      orgId: row.orgId,
+      alias: row.alias,
+      segment: row.segment,
+      role: row.role,
+      channel: row.channel,
+      relationship: row.relationship,
+      evidenceType: row.evidenceType,
+      date: row.date,
+      durationMin: row.durationMin ?? "",
+      notes: row.notes,
+    })),
+  );
+
+  return {
+    rows,
+    csv: redactedCsv,
+    errors: parsed.errors.map((error) => ({ row: error.line, reason: error.message })),
+    flags: [...flags],
+  };
+}
+
+/** Deterministic, non-cryptographic id for an import batch (no node:crypto). */
+function localBatchId(rows: ReadonlyArray<readonly [string, string]>): string {
+  const input = rows.map(([id, orgId]) => `${id}\u0000${orgId}`).join("\u0001");
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let index = 0; index < input.length; index += 1) {
+    const code = input.charCodeAt(index);
+    a = Math.imul(a ^ code, 16777619) >>> 0;
+    b = Math.imul(b ^ code, 2246822519) >>> 0;
+  }
+  return `local-${a.toString(16).padStart(8, "0")}${b.toString(16).padStart(8, "0")}`;
 }

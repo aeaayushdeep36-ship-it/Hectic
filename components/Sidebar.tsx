@@ -89,7 +89,7 @@ export function Sidebar({ workspaces }: { workspaces: readonly SidebarWorkspace[
       <div className="p-4 border-t border-[var(--border)]">
         <span
           aria-disabled="true"
-          className="flex items-center gap-2 text-sm text-[var(--ink-muted)] opacity-60 px-3 py-2 cursor-not-allowed"
+          className="flex items-center gap-2 text-sm text-[var(--ink-muted)] px-3 py-2 cursor-not-allowed"
         >
           <Settings size={16} aria-hidden="true" />
           Settings

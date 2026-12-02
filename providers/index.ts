@@ -234,8 +234,21 @@ class OpenAiCompatibleProvider implements Provider {
   }
 }
 
+/**
+ * When LLM_PROVIDER is unset, use the first real provider that has credentials
+ * instead of silently falling back to the mock. CI has no keys, so it still
+ * gets the deterministic mock.
+ */
+function autoProviderId(): string | undefined {
+  if (process.env.GEMINI_API_KEY) return "gemini";
+  if (process.env.GROQ_API_KEY) return "groq";
+  if (process.env.OPENROUTER_API_KEY) return "openrouter";
+  if (process.env.OLLAMA_BASE_URL) return "ollama";
+  return undefined;
+}
+
 export function getProvider(
-  requested: string | undefined = process.env.LLM_PROVIDER,
+  requested: string | undefined = process.env.LLM_PROVIDER ?? autoProviderId(),
   modelId?: string,
   apiKey?: string,
 ): Provider {

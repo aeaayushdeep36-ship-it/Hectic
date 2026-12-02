@@ -33,9 +33,14 @@ export function validateMobileNumber(raw: string): FieldValidationResult {
   return { ok: true, reason: null };
 }
 
+export const MIN_PASSWORD_LENGTH = 12;
+
 export function validatePasswordMatch(password: string, confirmPassword: string): FieldValidationResult {
-  if (password.length < 6) {
-    return { ok: false, reason: "Password must be at least 6 characters." };
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return {
+      ok: false,
+      reason: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
+    };
   }
   if (password !== confirmPassword) {
     return { ok: false, reason: "Passwords do not match. Please re-enter the same password." };

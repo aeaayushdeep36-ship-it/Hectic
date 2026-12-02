@@ -2,19 +2,13 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { composeStatement } from "../../../../agents";
 import { PrintButton } from "../../../../components/PrintButton";
-import { exportGate, getRun, getWorkspace, listRuns, listWorkspaces } from "../../../../server/store";
+import { exportGate, getRun, getWorkspace } from "../../../../server/store";
 
 export const dynamic = "force-dynamic";
 
-export function generateStaticParams() {
-  const params: Array<{ id: string }> = [];
-  for (const ws of listWorkspaces()) {
-    for (const r of listRuns(ws.slug)) {
-      params.push({ id: r.id });
-    }
-  }
-  return params;
-}
+// The route is dynamic: a run id only exists once a run has been created, so
+// there is nothing to enumerate at build time — and a build must never read
+// (let alone write) the store.
 
 export default async function StatementPage({
   params,
@@ -22,14 +16,14 @@ export default async function StatementPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const run = getRun(id);
+  const run = await getRun(id);
   if (!run) notFound();
-  const gate = exportGate(id);
-  const workspace = getWorkspace(run.workspaceSlug);
+  const gate = await exportGate(id);
+  const workspace = await getWorkspace(run.workspaceSlug);
   const sections = composeStatement(run);
 
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
+    <main className="min-h-screen bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
       <div className="no-print border-b border-[var(--border-hair)] px-6 py-3.5 flex items-center justify-between">
         <Link
           href={`/runs/${id}`}
@@ -50,6 +44,11 @@ export default async function StatementPage({
             {gate.empty
               ? "No confirmed claims audited."
               : `${gate.unresolved.length} blocking checkpoint(s) remaining.`}
+            {!gate.empty && gate.unresolved.length > 0 && (
+              <span className="block mt-1">
+                {gate.unresolved.join(", ")}
+              </span>
+            )}
           </div>
         )}
 
@@ -139,6 +138,6 @@ export default async function StatementPage({
           </footer>
         </article>
       </div>
-    </div>
+    </main>
   );
 }

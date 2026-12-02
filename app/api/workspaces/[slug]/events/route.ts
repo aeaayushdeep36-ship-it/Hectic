@@ -12,5 +12,5 @@ export async function GET(
   if (refused) return refused;
 
   const { slug } = await context.params;
-  return NextResponse.json({ events: auditEvents(slug) });
+  return NextResponse.json({ events: await auditEvents(slug) });
 }

@@ -391,7 +391,9 @@ describe("Build gate", () => {
     const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
       scripts: Record<string, string>;
     };
-    expect(pkg.scripts.build).toBe("npm run demo:rehearse && next build");
+    expect(pkg.scripts.build).toBe(
+      "npm run demo:rehearse -- --offline && node scripts/next-build.mjs",
+    );
   });
 });
 

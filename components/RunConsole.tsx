@@ -3,7 +3,7 @@
 import { motion } from "framer-motion";
 import { Check, Copy } from "lucide-react";
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AuthBar } from "./AuthBar";
 import { ThemeToggle } from "./theme-toggle";
 import type { FindingView, RunView } from "../lib/dto";
@@ -13,6 +13,7 @@ import {
   MODEL_BY_PROVIDER,
   PROVIDER_OPTIONS,
   type ProviderIdOption,
+  type ProviderOption,
 } from "../lib/provider-options";
 
 type StreamEvent =
@@ -26,6 +27,7 @@ type StreamEvent =
       cacheHits: number;
       fallbackReasons: readonly string[];
       latencyMs: number;
+      stopReason?: string | null;
     }
   | { type: "error"; message: string };
 
@@ -65,6 +67,31 @@ export function RunConsole({
   const [streamStep, setStreamStep] = useState<number>(4);
   const [streamLog, setStreamLog] = useState<string[]>([]);
   const [provider, setProvider] = useState<ProviderIdOption>(DEFAULT_ANALYSIS_PROVIDER);
+  // Provider choice is server policy: the server publishes the list it is
+  // willing to spend, and the console only offers those.
+  const [availableProviders, setAvailableProviders] = useState<readonly ProviderOption[]>(
+    PROVIDER_OPTIONS.filter((option) => option.id === DEFAULT_ANALYSIS_PROVIDER),
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/workspaces/${workspaceSlug}/runs/stream`, { cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body: { providers?: ProviderIdOption[] } | null) => {
+        if (cancelled || !body?.providers?.length) return;
+        const allowed = body.providers;
+        setAvailableProviders(PROVIDER_OPTIONS.filter((option) => allowed.includes(option.id)));
+        setProvider((current) =>
+          allowed.includes(current) ? current : allowed[0] ?? DEFAULT_ANALYSIS_PROVIDER,
+        );
+      })
+      .catch(() => {
+        // The server list is unavailable: keep the offline mock only.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspaceSlug]);
 
   const unresolved = run.findings.filter(
     (f) => f.resolution === null && f.finding !== "SUPPORTED",
@@ -141,7 +168,10 @@ export function RunConsole({
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ providerId: provider }),
       });
-      if (!response.ok || !response.body) throw new Error(`STREAM_${response.status}`);
+      if (!response.ok || !response.body) {
+        const body = (await response.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(body?.error ?? `STREAM_${response.status}`);
+      }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -168,7 +198,7 @@ export function RunConsole({
             setStreamLog((cur) => [
               ...cur,
               `Done · ${event.providerId} · ${event.callCount} calls · ${event.latencyMs}ms`,
-              `Finding hash ${event.findingHash}`,
+              event.stopReason ? `Stopped early · ${event.stopReason}` : `Finding hash ${event.findingHash}`,
             ]);
             const refreshed = await fetch(`/api/runs/${event.runId}`, { cache: "no-store" });
             if (refreshed.ok) {
@@ -195,14 +225,21 @@ export function RunConsole({
 
   async function doRecompute() {
     setBusy(true);
+    setExportError(null);
     try {
       const response = await fetch(`/api/runs/${run.id}/recompute`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ providerId: provider, modelId: MODEL_BY_PROVIDER[provider] }),
       });
-      const body = (await response.json()) as { identical?: boolean; run?: RunView };
-      if (body.identical !== undefined && body.run) {
+      const body = (await response.json().catch(() => null)) as
+        | { identical?: boolean; run?: RunView; error?: string }
+        | null;
+      if (!response.ok) {
+        setExportError(body?.error ?? `RECOMPUTE_${response.status}`);
+        return;
+      }
+      if (body?.identical !== undefined && body.run) {
         setRecompute({ identical: body.identical, hash: body.run.findingHash ?? "" });
       }
     } finally {
@@ -294,6 +331,7 @@ export function RunConsole({
             <ThemeToggle />
             <button
               type="button"
+              data-testid="export-statement"
               disabled={busy || unresolved.length > 0}
               onClick={() => void doExport()}
               title={
@@ -313,32 +351,49 @@ export function RunConsole({
       {/* ── Main Split (62% Left Sheet / 38% Right Inspector) ── */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12">
         {/* Left 62% (7 cols) — Print-Ready Statement */}
-        <div className="lg:col-span-7 p-6 sm:p-10 bg-[var(--bg-canvas)] flex flex-col items-center justify-start">
+        <main className="lg:col-span-7 p-6 sm:p-10 bg-[var(--bg-canvas)] flex flex-col items-center justify-start">
           <article className="print-sheet w-full max-w-[680px] bg-[var(--bg-sheet)] text-[var(--ink-sheet)] border border-[var(--border-hair)] px-10 py-12 rounded-none flex flex-col justify-between min-h-[540px]">
             <div>
+              {/* The export gate, applied to the printable sheet itself: an
+                  unresolved run must never print as a verified statement. */}
+              {unresolved.length > 0 && (
+                <div
+                  role="status"
+                  className="mb-6 px-4 py-3 bg-[var(--status-crimson-bg)] border border-[var(--status-crimson-border)] text-[var(--status-crimson)] font-mono-tabular text-[12px]"
+                >
+                  DRAFT — NOT VERIFIED · {unresolved.length} unresolved checkpoint(s) remaining.
+                </div>
+              )}
+
               <h1 className="font-display text-[36px] leading-[1.08] text-[#0F172A]">
-                Evidence Statement
+                {unresolved.length === 0 ? "Evidence Statement" : "Evidence Statement (Draft)"}
               </h1>
               <p className="mt-2 text-[13px] text-[#475569]">
                 {displayName} · {displayOrgs} independent organisation{displayOrgs === 1 ? "" : "s"}
               </p>
 
               {/* Crisp Swiss Hairline Table */}
-              <div className="mt-8 border-t border-[#0F172A] divide-y divide-[#CBD5E1]">
-                {run.findings.length === 0 ? (
-                  <p className="py-8 text-[13px] text-[#475569]">
-                    No confirmed claims were audited in this run.
-                  </p>
-                ) : (
-                  run.findings.map((finding, idx) => (
-                    <StatementClaimRow
-                      key={finding.claimId}
-                      index={idx + 1}
-                      finding={finding}
-                    />
-                  ))
-                )}
-              </div>
+              {unresolved.length > 0 ? (
+                <p className="py-8 text-[13px] text-[#991B1B]">
+                  Resolve all blocking checkpoints on the run page before exporting.
+                </p>
+              ) : (
+                <div className="mt-8 border-t border-[#0F172A] divide-y divide-[#CBD5E1]">
+                  {run.findings.length === 0 ? (
+                    <p className="py-8 text-[13px] text-[#475569]">
+                      No confirmed claims were audited in this run.
+                    </p>
+                  ) : (
+                    run.findings.map((finding, idx) => (
+                      <StatementClaimRow
+                        key={finding.claimId}
+                        index={idx + 1}
+                        finding={finding}
+                      />
+                    ))
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Bottom Verification Footer — single 1px Champagne Gold rule, no 3D seal */}
@@ -348,7 +403,7 @@ export function RunConsole({
               </p>
             </footer>
           </article>
-        </div>
+        </main>
 
         {/* Right 38% (5 cols) — Inspector */}
         <aside className="no-print lg:col-span-5 bg-[var(--bg-surface)] border-t lg:border-t-0 lg:border-l border-[var(--border-hair)] divide-y divide-[var(--border-hair)] flex flex-col">
@@ -541,7 +596,7 @@ export function RunConsole({
                 disabled={streaming || busy}
                 className="px-2.5 py-1.5 bg-[var(--bg-canvas)] border border-[var(--border-elevated)] rounded-[2px] font-mono-tabular text-[11px] text-[var(--ink-primary)]"
               >
-                {PROVIDER_OPTIONS.map((opt) => (
+                {availableProviders.map((opt) => (
                   <option key={opt.id} value={opt.id}>
                     {opt.label}
                   </option>
@@ -559,6 +614,7 @@ export function RunConsole({
 
               <button
                 type="button"
+                data-testid="recompute-run"
                 onClick={() => void doRecompute()}
                 disabled={busy || streaming}
                 className="px-3 py-1.5 border border-[var(--border-elevated)] bg-[var(--bg-surface)] text-[var(--ink-primary)] text-[11px] rounded-[2px] hover:bg-[var(--bg-elevated)] cursor-pointer disabled:opacity-40 transition-colors"

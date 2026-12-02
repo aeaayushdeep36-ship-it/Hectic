@@ -15,6 +15,8 @@ export interface RetryOptions {
   readonly sleep?: (ms: number) => Promise<void>;
   readonly random?: () => number;
   readonly onRetry?: (reason: string, attempt: number, delayMs: number) => void;
+  /** When it fires, no further attempt is made and the backoff ends early. */
+  readonly signal?: AbortSignal;
 }
 
 export const DEFAULT_RETRY_OPTIONS: Required<
@@ -48,8 +50,31 @@ function delayFor(
 }
 
 /**
+ * Sleep, but wake up immediately when the signal aborts. A disconnected client
+ * must not have to wait out a backoff before the run stops.
+ */
+function sleepWithSignal(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (!signal) return new Promise<void>((resolve) => setTimeout(resolve, ms));
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Returns the last completion after retries are exhausted. Agents decide what
  * to do with it; this helper never fabricates a successful completion.
+ *
+ * An aborted signal ends the retry loop: the provider budget is enforced
+ * where the call is made, so a retry can never spend past the ceiling.
  */
 export async function completeWithRetry(
   provider: Provider,
@@ -58,18 +83,26 @@ export async function completeWithRetry(
   options: RetryOptions = {},
 ): Promise<Completion> {
   const config = { ...DEFAULT_RETRY_OPTIONS, ...options };
-  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const sleep = options.sleep ?? ((ms: number) => sleepWithSignal(ms, options.signal));
   const random = options.random ?? Math.random;
   const maxRetries = options.maxRetries ?? config.maxRetries;
 
   let completion = await provider.complete(system, user);
-  for (let attempt = 0; attempt < maxRetries && !completion.ok && isRetryable(completion.errorCode); attempt += 1) {
+  for (
+    let attempt = 0;
+    attempt < maxRetries &&
+      !completion.ok &&
+      isRetryable(completion.errorCode) &&
+      !options.signal?.aborted;
+    attempt += 1
+  ) {
     const backoffMs = delayFor(attempt, config, random);
     const delayMs = completion.retryAfterMs
       ? Math.min(Math.max(backoffMs, completion.retryAfterMs), config.maxDelayMs)
       : backoffMs;
     options.onRetry?.(completion.errorCode ?? "UNKNOWN", attempt + 1, delayMs);
     await sleep(delayMs);
+    if (options.signal?.aborted) break;
     completion = await provider.complete(system, user);
   }
   return completion;
