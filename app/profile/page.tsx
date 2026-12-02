@@ -286,12 +286,6 @@ export default function ProfilePage() {
               </dd>
             </div>
             <div className="px-8 py-4 flex items-center justify-between gap-4">
-              <dt className="text-[var(--ink-secondary)]">User ID (UID)</dt>
-              <dd className="font-mono-tabular text-[var(--ink-secondary)] truncate max-w-[320px]">
-                {user.uid}
-              </dd>
-            </div>
-            <div className="px-8 py-4 flex items-center justify-between gap-4">
               <dt className="text-[var(--ink-secondary)]">Account Created</dt>
               <dd className="font-mono-tabular text-[var(--ink-secondary)]">
                 {user.metadata.creationTime ?? "—"}
